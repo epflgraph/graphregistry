@@ -6,6 +6,5 @@
       AND p.doc_id       = t.doc_id
       AND p.link_type    = t.link_type
       AND p.link_subtype = t.link_subtype
-      AND p.link_id      = t.link_id
-      AND t.deleted      = 0
-     WHERE t.doc_id  IS NULL;
+       AND p.link_id      = t.link_id
+      WHERE t.doc_id  IS NULL;

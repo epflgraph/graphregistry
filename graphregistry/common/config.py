@@ -99,9 +99,9 @@ class GlobalConfig:
         self.schema_graphsearch_prod_mirror = self.mysql_schema_names['test']['prod_mirror']
         self.schema_genai = self.mysql_schema_names['test']['genai']
 
-        # Path where index patch/rollback SQL files are generated.
-        # Default location is database/patches/ under the repository root.
-        self.index_patch_path = REPO_ROOT / "database" / "patches"
+        # Store generated transactional index patch/rollback artifacts in the
+        # runtime data tree, separate from the SQL templates and formulas in database/.
+        self.index_patch_path = REPO_ROOT / "data" / "index_patches"
 
         # Safety limits
         self.limit_per_type_max = self.settings.get('cli', {}).get('limit_per_type_max', 1000)
