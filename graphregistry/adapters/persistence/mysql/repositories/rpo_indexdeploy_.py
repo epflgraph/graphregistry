@@ -5,18 +5,25 @@
 # apply the same diff. Source/target metadata stays untouched, each generated
 # file has its own transaction, and callers receive the root containing patch/
 # and rollback/ rather than either child directory. Generation also supports an
-# introspection-only exact dry-run, resumable non-empty artifact pairs, and live
-# row progress without changing the generated SQL or its deterministic topology.
+# introspection-only exact dry-run, resumable non-empty artifact pairs, and selectable
+# live or plain row progress without changing generated SQL or its deterministic topology.
+# Optional local timestamps and shared consoles affect operator messages only, never artifact contents.
+# Operations over patch_max_rows warn and skip only their physical table; each public generation call
+# exposes fresh pair/table totals and ignored reasons while unrelated failures remain fatal.
 from __future__ import annotations
+from contextlib import nullcontext
 from datetime import datetime
 import gzip
 from itertools import chain
 import os
-import shutil
-import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterator, TextIO
+import shutil
+import sys
+import tempfile
+import time
+from typing import Callable, TYPE_CHECKING, Iterator, TextIO
 import rich
+from rich.console import Console
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -41,6 +48,124 @@ if TYPE_CHECKING:
     from graphregistry.application.ports.repositories.prt_databaseclient import DatabaseClient
     from graphregistry.common.config import GlobalConfig
 
+# Carry the externally inspectable outcome of one public patch-generation call.
+# A fresh instance is assigned for every call, pair totals count only completed tables,
+# and insertion-ordered ignored reasons let scripts display every skipped physical table.
+#==================#
+# Class Definition #
+#==================#
+class GenerationReport:
+
+    # Public Method: Initialize an empty report or retain the count from a newly started public run.
+    # Mutable ignored state belongs to this instance, preventing one generation from leaking into another.
+    def __init__(self, selected_tables: int = 0) -> None:
+        self.selected_tables = selected_tables
+        self.completed_tables = 0
+        self.planned_tables = 0
+        self.generated_pairs = 0
+        self.resumed_pairs = 0
+        self.ignored_tables: dict[str, str] = {}
+
+    # Public Method: Record one cap reason per physical table without hiding its first cause.
+    def ignore(self, table_name: str, reason: str) -> None:
+        self.ignored_tables.setdefault(table_name, reason)
+
+# Identify only operation-cap skips, separating their controlled continuation from real failures.
+# Streamed pair writers attach their two new artifact paths so generation can remove exactly those
+# untrusted files while preflight failures and resumed/preexisting artifacts remain untouched.
+#==================#
+# Class Definition #
+#==================#
+class _PatchCapExceeded(RuntimeError):
+
+    # Public Method: Retain the physical table, operation, observed count, cap, and cleanup scope.
+    def __init__(
+        self,
+        table_name: str,
+        operation: str,
+        observed_count: int,
+        patch_max_rows: int,
+    ) -> None:
+        super().__init__(table_name, operation, observed_count, patch_max_rows)
+        self.table_name = table_name
+        self.operation = operation
+        self.observed_count = observed_count
+        self.patch_max_rows = patch_max_rows
+        self.cleanup_paths: tuple[Path, ...] = ()
+
+    # Public Method: Mark only newly streamed current-operation files as untrusted and removable.
+    def mark_artifacts_for_cleanup(self, forward_path: Path, rollback_path: Path) -> None:
+        self.cleanup_paths = (forward_path, rollback_path)
+
+# Report generation through Rich's small add_task/update interface without opening
+# a live terminal display. Each task emits one start and one idempotent completion
+# line; periodic updates use an injected monotonic clock and never sleep, making the
+# seam suitable for redirected nohup logs as well as deterministic unit tests.
+#==================#
+# Class Definition #
+#==================#
+class _PlainProgress:
+
+    # Public Method: Retain the adapter logger, throttling interval, and monotonic clock.
+    # No output occurs until a caller adds a task, and task state stays local to this display.
+    def __init__(
+        self,
+        log: Callable[[str, str], None],
+        interval: float = 5.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._log = log
+        self._interval = interval
+        self._clock = clock
+        self._tasks: dict[TaskID, dict] = {}
+
+    # Public Method: Register one operation direction and immediately expose its known or unknown total.
+    # Rich-compatible extra task options are accepted and ignored because plain output has no bar styling.
+    def add_task(self, description: str, total: int | None = None, **kwargs) -> TaskID:
+        task_id = TaskID(len(self._tasks))
+        self._tasks[task_id] = {
+            "completed"  : 0,
+            "description": description,
+            "finished"   : False,
+            "last_emit"  : self._clock(),
+            "total"      : total,
+        }
+        total_label = f"{total:,} rows" if total is not None else "unknown"
+        self._log("bright_black", f"📊 {description}: started; total={total_label}")
+        return task_id
+
+    # Public Method: Accumulate actual retrieved rows and emit at most one throttled intermediate entry.
+    # Completed tasks ignore later calls so their final count cannot be duplicated by downstream batching.
+    def update(self, task_id: TaskID, advance: float = 0.0, **kwargs) -> None:
+        task = self._tasks[task_id]
+        if task["finished"]:
+            return
+        task["completed"] += advance
+        now = self._clock()
+        if now - task["last_emit"] < self._interval:
+            return
+        task["last_emit"] = now
+        self._log("bright_black", f"📊 {task['description']}: processed {self._row_status(task)}")
+
+    # Public Method: Emit the authoritative row total exactly once when its stream has finished.
+    # Unknown totals therefore receive the same completion guarantee as preflight-counted tasks.
+    def complete_task(self, task_id: TaskID) -> None:
+        task = self._tasks[task_id]
+        if task["finished"]:
+            return
+        task["finished"] = True
+        self._log("green", f"✅ {task['description']}: completed {self._row_status(task)}")
+
+    # Internal Method: Format known totals with percentages and unknown totals with completed rows only.
+    @staticmethod
+    def _row_status(task: dict) -> str:
+        completed = task["completed"]
+        total = task["total"]
+        if total is None:
+            return f"{completed:,.0f} rows (total unknown)"
+        percent = completed / total * 100 if total else 100.0
+        return f"{completed:,.0f}/{total:,} rows ({percent:.1f}%)"
+
 # Coordinate same-server diffs through the injected client and patch configuration.
 # Forward/rollback artifacts synchronize only business keys and common payload while
 # production identity/processing metadata stays untouched; record_deleted remains
@@ -59,29 +184,60 @@ class MySQLIndexDeploy(IndexDeployRepository):
         }
     )
 
-    # Public Method: Retain the injected database client and patch configuration.
-    # SQL is not executed during construction; debug controls query display and
-    # use_unhex controls string rendering only when artifacts are generated.
+    # Public Method: Retain the injected database client, rendering options, and progress policy.
+    # SQL is not executed during construction. Invalid output modes fail immediately; auto resolves
+    # against real stdout terminal status so unattended default runs never select live ANSI bars.
     def __init__(
         self,
         db: DatabaseClient,
         glbcfg: GlobalConfig,
         debug: bool = False,
         use_unhex: bool = False,
+        output_mode: str = "auto",
+        include_timestamps: bool = False,
+        console: Console | None = None,
     ) -> None:
+        if output_mode not in {"auto", "interactive", "log"}:
+            raise ValueError("output_mode must be one of: auto, interactive, log.")
         self.db = db
         self.glbcfg = glbcfg
         self.debug = debug
         self.use_unhex = use_unhex
+        self.output_mode = output_mode
+        self.include_timestamps = include_timestamps
+        self.console = console
+        self.last_generation_report = GenerationReport()
+
+        # Rich exposes forced terminal selection at construction; propagate explicit interactivity to shared consoles.
+        if output_mode == "interactive" and self.console is not None:
+            self.console._force_terminal = True
+        interactive = output_mode == "interactive" or (output_mode == "auto" and sys.stdout.isatty())
+        self.effective_output_mode = "interactive" if interactive else "log"
+
+    # Internal Method: Prefix an operator message only when local timestamps were explicitly enabled.
+    def _message_text(self, message: str) -> str:
+        if not self.include_timestamps:
+            return message
+        return f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S')} {message}"
+
+    # Internal Method: Render through an injected recording console or preserve module-level Rich output.
+    def _emit(self, *objects, **kwargs) -> None:
+        if self.console is None:
+            rich.print(*objects, **kwargs)
+            return
+        self.console.print(*objects, **kwargs)
 
     # Internal Method: Emit one consistently coloured operational status message.
     def _log(self, color: str, message: str) -> None:
-        rich.print(f"[{color}]{message}[/{color}]")
+        self._emit(f"[{color}]{self._message_text(message)}[/{color}]")
 
     # Internal Method: Separate one deployment phase or physical table with a visible heading.
     def _section(self, title: str) -> None:
-        rich.print()
-        rich.print(Rule(f"[bold cyan]{title}[/bold cyan]", style="bright_black"))
+        self._emit()
+        self._emit(Rule(
+            f"[bold cyan]{self._message_text(title)}[/bold cyan]",
+            style="bright_black",
+        ))
 
     # Public Method: Count every requested table diff without modifying either schema.
     # Tables are resolved independently so the returned mapping retains the
@@ -230,9 +386,9 @@ class MySQLIndexDeploy(IndexDeployRepository):
 
     # Public Method: Plan or generate patch/rollback pairs under an isolated or supplied run root.
     # Dry-run performs only discovery, introspection, and exact counted planning before returning
-    # None without a root. Normal runs retain their existing cap and pair-count checks; resume
-    # reuses only complete non-empty pairs. Failures remove newly owned roots but preserve supplied
-    # roots so operators can inspect or deliberately resume their existing work.
+    # None without a root. Cap overflows warn, clean only new overflowing pairs, and continue other
+    # tables; resume reuses only complete non-empty pairs. Unrelated failures remove newly owned roots
+    # but preserve supplied roots, and every call refreshes last_generation_report for final summaries.
     def generate_patch_files(
         self,
         source_engine: str,
@@ -247,6 +403,7 @@ class MySQLIndexDeploy(IndexDeployRepository):
         dry_run: bool = False,
         output_folder: Path | None = None,
     ) -> Path | None:
+        self.last_generation_report = GenerationReport(selected_tables=len(table_specs))
         self._require_same_server(source_engine, target_engine)
         self._validate_batch_sizes(replace_batch_size, delete_batch_size, insert_batch_size)
 
@@ -296,22 +453,36 @@ class MySQLIndexDeploy(IndexDeployRepository):
             f"INSERT={insert_batch_size}, DELETE={delete_batch_size}",
         )
 
-        # Plan or generate every table before exposing a real run as successfully completed.
+        # Continue only for cap skips; every unrelated failure retains the existing root-cleanup policy.
+        report = self.last_generation_report
         try:
             for spec in table_specs:
-                self._generate_table_patch_files(
-                    source_engine      = source_engine,
-                    target_engine      = target_engine,
-                    spec               = spec,
-                    patch_dir          = patch_dir,
-                    rollback_dir       = rollback_dir,
-                    schema_overrides   = schema_overrides,
-                    replace_batch_size = replace_batch_size,
-                    delete_batch_size  = delete_batch_size,
-                    insert_batch_size  = insert_batch_size,
-                    skip_count         = skip_count,
-                    dry_run            = dry_run,
-                )
+                if self._table_name(spec) in report.ignored_tables:
+                    continue
+                try:
+                    generated_pairs, resumed_pairs = self._generate_table_patch_files(
+                        source_engine      = source_engine,
+                        target_engine      = target_engine,
+                        spec               = spec,
+                        patch_dir          = patch_dir,
+                        rollback_dir       = rollback_dir,
+                        schema_overrides   = schema_overrides,
+                        replace_batch_size = replace_batch_size,
+                        delete_batch_size  = delete_batch_size,
+                        insert_batch_size  = insert_batch_size,
+                        skip_count         = skip_count,
+                        dry_run            = dry_run,
+                    )
+                except _PatchCapExceeded as error:
+                    self._ignore_table_for_cap(error)
+                    continue
+
+                # Counts and pairs from a cap-skipped table never reach this successful-table accounting.
+                report.planned_tables += 1
+                if not dry_run:
+                    report.completed_tables += 1
+                    report.generated_pairs += generated_pairs
+                    report.resumed_pairs += resumed_pairs
         except Exception:
             if owns_patch_root and patch_root is not None:
                 shutil.rmtree(patch_root)
@@ -328,6 +499,26 @@ class MySQLIndexDeploy(IndexDeployRepository):
         self._log("green", f"📂 Forward files: {patch_dir}")
         self._log("green", f"↩️ Rollback files: {rollback_dir}")
         return patch_root
+
+    # Internal Method: Remove only newly streamed overflow files and record one visible table skip.
+    # Preflight skips have no cleanup paths, and resumed/preexisting artifacts are therefore never deleted.
+    def _ignore_table_for_cap(self, error: _PatchCapExceeded) -> None:
+        for artifact_path in error.cleanup_paths:
+            artifact_path.unlink(missing_ok=True)
+        operation = error.operation.upper()
+        reason = (
+            f"{operation}={error.observed_count:,} > "
+            f"patch_max_rows={error.patch_max_rows:,}"
+        )
+        report = self.last_generation_report
+        if error.table_name in report.ignored_tables:
+            return
+        report.ignore(error.table_name, reason)
+        self._log(
+            "bold yellow",
+            f"⚠️ IGNORED {error.table_name}: {reason}; "
+            "all remaining work for this exact physical table was skipped",
+        )
 
     # Public Method: Return actual insert, delete, and changed-row counts for one table.
     # The same ordered SELECT statements used for artifact generation are wrapped
@@ -447,10 +638,28 @@ class MySQLIndexDeploy(IndexDeployRepository):
         if any(size <= 0 for size in batch_sizes):
             raise ValueError("Patch batch sizes must be positive integers.")
 
+    # Internal Method: Create the selected plain logger or transient live Rich display.
+    # Explicit interactive mode forces terminal rendering even when redirected; operators should
+    # therefore avoid redirecting that mode unless ANSI control sequences are acceptable in the file.
+    def _create_progress(self) -> Progress | _PlainProgress:
+        if self.effective_output_mode == "log":
+            return _PlainProgress(log=self._log)
+        progress_console = self.console if self.console is not None else Console(force_terminal=True)
+        return Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            TimeRemainingColumn(),
+            console   = progress_console,
+            transient = True,
+        )
+
     # Internal Method: Plan one table or generate its three matching forward/rollback pairs.
     # Shared count preflights drive the compact plan and each known progress total. Dry-run stops
-    # immediately after that plan; real generation uses one transient table-scoped Rich display,
-    # while pair-level validation protects resumed artifacts and final row-count safety.
+    # immediately after that plan; real generation uses one table-scoped selected display, while
+    # pair-level validation protects resumed artifacts and returns new/resumed pair counts only on success.
     def _generate_table_patch_files(
         self,
         source_engine: str,
@@ -464,7 +673,7 @@ class MySQLIndexDeploy(IndexDeployRepository):
         insert_batch_size: int = 100,
         skip_count: bool = False,
         dry_run: bool = False,
-    ) -> None:
+    ) -> tuple[int, int]:
         table_name, key_columns, payload_columns, queries = self._table_context(
             source_engine    = source_engine,
             target_engine    = target_engine,
@@ -484,9 +693,11 @@ class MySQLIndexDeploy(IndexDeployRepository):
             engine_name = target_engine if op == "delete" else source_engine
             count = self._count_rows(engine_name, queries[f"forward_{op}"])
             if count > self.glbcfg.patch_max_rows:
-                raise ValueError(
-                    f"{table_name} {op.upper()} has {count} rows, exceeding "
-                    f"patch_max_rows={self.glbcfg.patch_max_rows}."
+                raise _PatchCapExceeded(
+                    table_name     = table_name,
+                    operation      = op,
+                    observed_count = count,
+                    patch_max_rows = self.glbcfg.patch_max_rows,
                 )
             counts[op] = count
 
@@ -500,22 +711,18 @@ class MySQLIndexDeploy(IndexDeployRepository):
             f"UPDATE={replace_label} rows",
         )
         if dry_run:
-            return
+            return 0, 0
         if patch_dir is None or rollback_dir is None:
             raise ValueError("Real patch generation requires patch and rollback directories.")
 
-        # Keep only this table's six possible tasks visible and clear them when its generation ends.
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            MofNCompleteColumn(),
-            TimeElapsedColumn(),
-            TimeRemainingColumn(),
-            transient = True,
-        ) as progress:
+        # Keep one table's tasks in the selected display; plain logging needs no live context cleanup.
+        generated_pairs = 0
+        resumed_pairs = 0
+        progress = self._create_progress()
+        progress_context = progress if isinstance(progress, Progress) else nullcontext(progress)
+        with progress_context:
             # Source-only rows become INSERT statements and their rollback deletes those keys.
-            self._generate_insert_pair(
+            new_generated, new_resumed = self._generate_insert_pair(
                 patch_dir       = patch_dir,
                 rollback_dir    = rollback_dir,
                 table_name      = table_name,
@@ -527,9 +734,11 @@ class MySQLIndexDeploy(IndexDeployRepository):
                 batch_size      = insert_batch_size,
                 progress        = progress,
             )
+            generated_pairs += new_generated
+            resumed_pairs += new_resumed
 
             # Target-only keys become DELETE statements and rollback restores full target rows.
-            self._generate_delete_pair(
+            new_generated, new_resumed = self._generate_delete_pair(
                 patch_dir       = patch_dir,
                 rollback_dir    = rollback_dir,
                 table_name      = table_name,
@@ -541,9 +750,11 @@ class MySQLIndexDeploy(IndexDeployRepository):
                 batch_size      = delete_batch_size,
                 progress        = progress,
             )
+            generated_pairs += new_generated
+            resumed_pairs += new_resumed
 
             # Changed rows retain REPLACE filenames while progress accurately labels UPDATE direction.
-            self._generate_replace_pair(
+            new_generated, new_resumed = self._generate_replace_pair(
                 patch_dir       = patch_dir,
                 rollback_dir    = rollback_dir,
                 table_name      = table_name,
@@ -556,6 +767,9 @@ class MySQLIndexDeploy(IndexDeployRepository):
                 batch_size      = replace_batch_size,
                 progress        = progress,
             )
+            generated_pairs += new_generated
+            resumed_pairs += new_resumed
+        return generated_pairs, resumed_pairs
 
     # Internal Method: Reuse a valid existing operation pair without requerying or rewriting either side.
     # Missing pairs are eligible for generation, whereas one-sided, unreadable, empty, or uncommitted
@@ -632,7 +846,7 @@ class MySQLIndexDeploy(IndexDeployRepository):
     # Internal Method: Add one known or unknown-total row task to the current table display.
     @staticmethod
     def _add_progress_task(
-        progress: Progress | None,
+        progress: Progress | _PlainProgress | None,
         table_name: str,
         operation: str,
         direction: str,
@@ -644,6 +858,15 @@ class MySQLIndexDeploy(IndexDeployRepository):
             description = f"{table_name}: {operation} {direction}",
             total       = expected_count,
         )
+
+    # Internal Method: Close plain tasks after streaming without changing live Rich task behavior.
+    @staticmethod
+    def _complete_progress_task(
+        progress: Progress | _PlainProgress | None,
+        task_id: TaskID | None,
+    ) -> None:
+        if isinstance(progress, _PlainProgress) and task_id is not None:
+            progress.complete_task(task_id)
 
     # Internal Method: Reuse or write and validate the source-only insert/delete rollback pair.
     # Existing valid pairs return before zero-count handling or row retrieval. New files receive
@@ -660,13 +883,13 @@ class MySQLIndexDeploy(IndexDeployRepository):
         expected_count: int | None,
         batch_size: int,
         progress: Progress | None = None,
-    ) -> None:
+    ) -> tuple[int, int]:
         forward_path = patch_dir / f"{table_name}_INSERT.sql.gz"
         rollback_path = rollback_dir / f"{table_name}_INSERT.sql.gz"
         if self._reuse_existing_pair(forward_path, rollback_path, table_name, "insert", expected_count):
-            return
+            return 0, 1
         if expected_count == 0:
-            return
+            return 0, 0
 
         # Forward rows carry keys and payload while rollback needs only the same business keys.
         forward_task = self._add_progress_task(progress, table_name, "INSERT", "forward", expected_count)
@@ -681,6 +904,7 @@ class MySQLIndexDeploy(IndexDeployRepository):
             progress        = progress,
             task_id         = forward_task,
         )
+        self._complete_progress_task(progress, forward_task)
         rollback_task = self._add_progress_task(progress, table_name, "INSERT", "rollback", expected_count)
         rollback_count = self._stream_delete_from_query(
             file_path   = rollback_path,
@@ -692,13 +916,19 @@ class MySQLIndexDeploy(IndexDeployRepository):
             progress    = progress,
             task_id     = rollback_task,
         )
-        self._verify_pair_counts(
-            table_name     = table_name,
-            op             = "insert",
-            expected_count = expected_count,
-            forward_count  = forward_count,
-            rollback_count = rollback_count,
-        )
+        self._complete_progress_task(progress, rollback_task)
+        try:
+            self._verify_pair_counts(
+                table_name     = table_name,
+                op             = "insert",
+                expected_count = expected_count,
+                forward_count  = forward_count,
+                rollback_count = rollback_count,
+            )
+        except _PatchCapExceeded as error:
+            error.mark_artifacts_for_cleanup(forward_path, rollback_path)
+            raise
+        return int(forward_path.is_file() and rollback_path.is_file()), 0
 
     # Internal Method: Reuse or write and validate the target-only delete/insert rollback pair.
     # Complete existing pairs are untouched, while new forward keys and rollback payload images
@@ -715,13 +945,13 @@ class MySQLIndexDeploy(IndexDeployRepository):
         expected_count: int | None,
         batch_size: int,
         progress: Progress | None = None,
-    ) -> None:
+    ) -> tuple[int, int]:
         forward_path = patch_dir / f"{table_name}_DELETE.sql.gz"
         rollback_path = rollback_dir / f"{table_name}_DELETE.sql.gz"
         if self._reuse_existing_pair(forward_path, rollback_path, table_name, "delete", expected_count):
-            return
+            return 0, 1
         if expected_count == 0:
-            return
+            return 0, 0
 
         # The forward file stores keys while rollback captures all old target payload values.
         forward_task = self._add_progress_task(progress, table_name, "DELETE", "forward", expected_count)
@@ -735,6 +965,7 @@ class MySQLIndexDeploy(IndexDeployRepository):
             progress    = progress,
             task_id     = forward_task,
         )
+        self._complete_progress_task(progress, forward_task)
         rollback_task = self._add_progress_task(progress, table_name, "DELETE", "rollback", expected_count)
         rollback_count = self._stream_insert_from_query(
             file_path       = rollback_path,
@@ -747,13 +978,19 @@ class MySQLIndexDeploy(IndexDeployRepository):
             progress        = progress,
             task_id         = rollback_task,
         )
-        self._verify_pair_counts(
-            table_name     = table_name,
-            op             = "delete",
-            expected_count = expected_count,
-            forward_count  = forward_count,
-            rollback_count = rollback_count,
-        )
+        self._complete_progress_task(progress, rollback_task)
+        try:
+            self._verify_pair_counts(
+                table_name     = table_name,
+                op             = "delete",
+                expected_count = expected_count,
+                forward_count  = forward_count,
+                rollback_count = rollback_count,
+            )
+        except _PatchCapExceeded as error:
+            error.mark_artifacts_for_cleanup(forward_path, rollback_path)
+            raise
+        return int(forward_path.is_file() and rollback_path.is_file()), 0
 
     # Internal Method: Reuse or write per-key updates from new source and old target values.
     # Existing pairs are checked before payload/count shortcuts so stale SQL cannot evade validation.
@@ -772,15 +1009,15 @@ class MySQLIndexDeploy(IndexDeployRepository):
         expected_count: int | None,
         batch_size: int,
         progress: Progress | None = None,
-    ) -> None:
+    ) -> tuple[int, int]:
         forward_path = patch_dir / f"{table_name}_REPLACE.sql.gz"
         rollback_path = rollback_dir / f"{table_name}_REPLACE.sql.gz"
         if self._reuse_existing_pair(forward_path, rollback_path, table_name, "replace", expected_count):
-            return
+            return 0, 1
         if expected_count == 0 or not payload_columns:
             if expected_count not in (None, 0) and not payload_columns:
                 raise ValueError(f"{table_name} changed rows exist without comparable payload.")
-            return
+            return 0, 0
 
         # Both directions use one UPDATE per key and differ only in captured payload origin.
         forward_task = self._add_progress_task(progress, table_name, "UPDATE", "forward", expected_count)
@@ -795,6 +1032,7 @@ class MySQLIndexDeploy(IndexDeployRepository):
             progress        = progress,
             task_id         = forward_task,
         )
+        self._complete_progress_task(progress, forward_task)
         rollback_task = self._add_progress_task(progress, table_name, "UPDATE", "rollback", expected_count)
         rollback_count = self._stream_update_from_query(
             file_path       = rollback_path,
@@ -807,13 +1045,19 @@ class MySQLIndexDeploy(IndexDeployRepository):
             progress        = progress,
             task_id         = rollback_task,
         )
-        self._verify_pair_counts(
-            table_name     = table_name,
-            op             = "replace",
-            expected_count = expected_count,
-            forward_count  = forward_count,
-            rollback_count = rollback_count,
-        )
+        self._complete_progress_task(progress, rollback_task)
+        try:
+            self._verify_pair_counts(
+                table_name     = table_name,
+                op             = "replace",
+                expected_count = expected_count,
+                forward_count  = forward_count,
+                rollback_count = rollback_count,
+            )
+        except _PatchCapExceeded as error:
+            error.mark_artifacts_for_cleanup(forward_path, rollback_path)
+            raise
+        return int(forward_path.is_file() and rollback_path.is_file()), 0
 
     # Internal Method: Accept paired zero-row streams, enforce the cap, and reject mismatched totals.
     def _verify_pair_counts(
@@ -839,9 +1083,11 @@ class MySQLIndexDeploy(IndexDeployRepository):
                 f"expected={expected_count}, retrieved={forward_count}."
             )
         if forward_count > self.glbcfg.patch_max_rows:
-            raise ValueError(
-                f"{table_name} {op.upper()} streamed {forward_count} rows, exceeding "
-                f"patch_max_rows={self.glbcfg.patch_max_rows}."
+            raise _PatchCapExceeded(
+                table_name     = table_name,
+                operation      = op,
+                observed_count = forward_count,
+                patch_max_rows = self.glbcfg.patch_max_rows,
             )
         self._log(
             "green",

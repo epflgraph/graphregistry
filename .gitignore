@@ -337,3 +337,8 @@ scripts/security/gittools/scan-leaks.sh
 scripts/security/gittools/scan-staged.sh
 scripts/loop/loop.pid
 integrity_check_queries.txt
+TEST_request_get_many.json
+TEST_request_get.json
+scripts/course_details/course_details_run_01.json
+scripts/course_details/course_details_run_02.json
+scripts/course_details/fetch_course_details.py

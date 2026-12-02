@@ -2,11 +2,13 @@
 # Verify same-server GraphSearch deployment entirely with in-memory database fakes.
 # Canned COUNT(*) responses and ordered chunk rows exercise direct SQL, forward and
 # rollback artifacts, generation/apply dry-runs, exact progress accounting, safe
-# resume behavior, safety failures, run isolation, exclusions, and the canonical
-# import alias without connecting to MySQL or executing generated writes.
+# resume behavior, safety failures, run isolation, object/table exclusions, selectable
+# progress, optional timestamps/log capture, SQL presentation independence, cap-skip continuation,
+# fresh generation reports and summaries, and the canonical import alias without connecting to MySQL.
 from __future__ import annotations
 import gzip
 from pathlib import Path
+import re
 import pytest
 import graphregistry.adapters.persistence.mysql.repositories.rpo_indexdeploy as canonical_module
 import graphregistry.adapters.persistence.mysql.repositories.rpo_indexdeploy_ as implementation_module
@@ -111,6 +113,9 @@ def _make_repo(
     tmp_path: Path,
     columns: list[str] | None = None,
     patch_max_rows: int = 100,
+    output_mode: str = "auto",
+    include_timestamps: bool = False,
+    console = None,
 ) -> tuple[MySQLIndexDeploy, FakeDB]:
     db = FakeDB()
     table_name = "Index_D_Person"
@@ -126,11 +131,24 @@ def _make_repo(
     db.columns_by_table[f"graphsearch_test.{table_name}"] = selected_columns
     db.columns_by_table[f"graphsearch_prod_mirror.{table_name}"] = selected_columns
     config = FakeConfig(tmp_path / "runs", patch_max_rows=patch_max_rows)
-    return MySQLIndexDeploy(db=db, glbcfg=config), db
+    repo = MySQLIndexDeploy(
+        db                 = db,
+        glbcfg             = config,
+        output_mode        = output_mode,
+        include_timestamps = include_timestamps,
+        console            = console,
+    )
+    return repo, db
 
-# Internal Function: Select the standard doc specification shared by focused tests.
-def _doc_spec() -> IndexTableSpec:
-    return IndexTableSpec(table_type="doc", doc_type="Person")
+# Internal Function: Select a document specification, defaulting to the standard Person fixture.
+def _doc_spec(doc_type: str = "Person") -> IndexTableSpec:
+    return IndexTableSpec(table_type="doc", doc_type=doc_type)
+
+# Internal Function: Register another document table with the standard fixture's source/target columns.
+def _register_doc_table(db: FakeDB, doc_type: str) -> None:
+    columns = db.columns_by_table["graphsearch_test.Index_D_Person"]
+    db.columns_by_table[f"graphsearch_test.Index_D_{doc_type}"] = list(columns)
+    db.columns_by_table[f"graphsearch_prod_mirror.Index_D_{doc_type}"] = list(columns)
 
 # Internal Function: Read a generated or manually prepared gzip artifact as normalized SQL text.
 def _read_gzip(path: Path) -> str:
@@ -333,13 +351,119 @@ def test_same_server_requirement_and_page_profile_schema(tmp_path) -> None:
     )
     assert schemas == ("graphsearch_test", "graphsearch_prod_mirror")
 
-# Public Function: Verify cap overflow and absent required tables fail without leaving partial run roots.
-def test_generation_fails_for_cap_overflow_and_missing_tables(tmp_path) -> None:
+# Public Function: Verify count-preflight cap overflow warns, skips one table, and continues generation.
+def test_generation_cap_overflow_skips_table_and_continues(tmp_path, monkeypatch) -> None:
     repo, db = _make_repo(tmp_path, patch_max_rows=1)
-    db.count_results = [2]
+    _register_doc_table(db, "Course")
+    db.count_results = [2, 1, 0, 0]
+    db.chunk_results = [
+        [("Course", "c1", "course title", 0)],
+        [("Course", "c1")],
+    ]
+    messages = []
+    monkeypatch.setattr(repo, "_log", lambda color, message: messages.append(message))
 
-    # The first counted operation exceeds the cap, so generation fails before writing any artifact.
-    with pytest.raises(ValueError, match="exceeding patch_max_rows"):
+    # Person overflows before chunk retrieval, then Course emits its valid forward/rollback INSERT pair.
+    patch_root = repo.generate_patch_files(
+        source_engine    = "coresrv",
+        target_engine    = "coresrv",
+        table_specs      = [_doc_spec(), _doc_spec("Course")],
+        schema_overrides = SCHEMA_OVERRIDES,
+    )
+
+    # The root remains for successful work, while Person has no files and no paginated row queries.
+    assert (patch_root / "patch" / "Index_D_Course_INSERT.sql.gz").is_file()
+    assert (patch_root / "rollback" / "Index_D_Course_INSERT.sql.gz").is_file()
+    assert list(patch_root.glob("*/*Person*.sql.gz")) == []
+    person_chunks = [
+        call["query"] for call in db.read_calls
+        if "LIMIT" in call["query"] and "Index_D_Person" in call["query"]
+    ]
+    assert person_chunks == []
+    assert sum("⚠️ IGNORED Index_D_Person" in message for message in messages) == 1
+    report = repo.last_generation_report
+    assert report.ignored_tables == {"Index_D_Person": "INSERT=2 > patch_max_rows=1"}
+    assert (report.selected_tables, report.planned_tables, report.completed_tables) == (2, 1, 1)
+    assert report.generated_pairs == 1
+
+# Public Function: Verify streamed overflow deletes only its new pair and preserves resumed/other-table work.
+def test_streamed_cap_overflow_cleans_current_pair_and_continues(tmp_path) -> None:
+    repo, db = _make_repo(tmp_path / "stream", patch_max_rows=1)
+    _register_doc_table(db, "Course")
+    run_root = tmp_path / "resume-root"
+    patch_dir = run_root / "patch"
+    rollback_dir = run_root / "rollback"
+    patch_dir.mkdir(parents=True)
+    rollback_dir.mkdir()
+    preserved_paths = (
+        patch_dir / "Index_D_Person_INSERT.sql.gz",
+        rollback_dir / "Index_D_Person_INSERT.sql.gz",
+    )
+    complete_sql = "SET NAMES utf8mb4;\nSTART TRANSACTION;\nCOMMIT;\n"
+    for path in preserved_paths:
+        _write_gzip(path, complete_sql)
+    original_bytes = {path: path.read_bytes() for path in preserved_paths}
+    db.chunk_results = [
+        [("Person", "p1"), ("Person", "p2")],
+        [("Person", "p1", "first", 0), ("Person", "p2", "second", 0)],
+        [("Course", "c1", "course title", 0)],
+        [("Course", "c1")],
+    ]
+
+    # Person resumes INSERT, overflows newly streamed DELETE, and leaves Course eligible to finish afterward.
+    result_root = repo.generate_patch_files(
+        source_engine    = "coresrv",
+        target_engine    = "coresrv",
+        table_specs      = [_doc_spec(), _doc_spec("Course")],
+        schema_overrides = SCHEMA_OVERRIDES,
+        skip_count       = True,
+        output_folder    = run_root,
+    )
+
+    # Only the untrusted DELETE pair disappears; resumed INSERT bytes and later Course artifacts survive.
+    assert result_root == run_root
+    for path, content in original_bytes.items():
+        assert path.read_bytes() == content
+    assert not (patch_dir / "Index_D_Person_DELETE.sql.gz").exists()
+    assert not (rollback_dir / "Index_D_Person_DELETE.sql.gz").exists()
+    assert (patch_dir / "Index_D_Course_INSERT.sql.gz").is_file()
+    assert (rollback_dir / "Index_D_Course_INSERT.sql.gz").is_file()
+    report = repo.last_generation_report
+    assert report.ignored_tables == {"Index_D_Person": "DELETE=2 > patch_max_rows=1"}
+    assert report.generated_pairs == 1
+    assert report.resumed_pairs == 0
+    assert report.completed_tables == 1
+
+# Public Function: Verify dry-run cap overflow continues exact planning without creating an artifact root.
+def test_generation_dry_run_cap_overflow_is_reported(tmp_path) -> None:
+    repo, db = _make_repo(tmp_path, patch_max_rows=1)
+    _register_doc_table(db, "Course")
+    db.count_results = [2, 0, 0, 0]
+
+    # Person is skipped after its first COUNT while Course still receives all three exact preflights.
+    result = repo.generate_patch_files(
+        source_engine    = "coresrv",
+        target_engine    = "coresrv",
+        table_specs      = [_doc_spec(), _doc_spec("Course")],
+        schema_overrides = SCHEMA_OVERRIDES,
+        dry_run          = True,
+    )
+
+    # Planning returns the historical None shape and exposes the ignored reason through its fresh report.
+    assert result is None
+    assert len(db.read_calls) == 4
+    assert not (tmp_path / "runs").exists()
+    assert repo.last_generation_report.planned_tables == 1
+    assert repo.last_generation_report.completed_tables == 0
+    assert repo.last_generation_report.ignored_tables == {
+        "Index_D_Person": "INSERT=2 > patch_max_rows=1",
+    }
+
+# Public Function: Verify absent required tables remain fatal and remove a newly owned incomplete root.
+def test_generation_missing_table_still_fails_and_cleans_new_root(tmp_path) -> None:
+    repo, db = _make_repo(tmp_path)
+    db.missing_tables.add("graphsearch_test.Index_D_Person")
+    with pytest.raises(FileNotFoundError, match="Required patch table"):
         repo.generate_patch_files(
             source_engine    = "coresrv",
             target_engine    = "coresrv",
@@ -347,34 +471,6 @@ def test_generation_fails_for_cap_overflow_and_missing_tables(tmp_path) -> None:
             schema_overrides = SCHEMA_OVERRIDES,
         )
     assert list((tmp_path / "runs").iterdir()) == []
-
-    # Skipping count preflights still fails a streamed overflow and cleans the newly created run root.
-    stream_repo, stream_db = _make_repo(tmp_path / "stream", patch_max_rows=1)
-    stream_db.chunk_results = [
-        [("Person", "p1", "first", 0), ("Person", "p2", "second", 0)],
-        [("Person", "p1"), ("Person", "p2")],
-    ]
-    with pytest.raises(ValueError, match="streamed 2 rows"):
-        stream_repo.generate_patch_files(
-            source_engine    = "coresrv",
-            target_engine    = "coresrv",
-            table_specs      = [_doc_spec()],
-            schema_overrides = SCHEMA_OVERRIDES,
-            skip_count       = True,
-        )
-    assert list((tmp_path / "stream" / "runs").iterdir()) == []
-
-    # A separate run with an absent required source table cannot silently emit an incomplete patch.
-    missing_repo, missing_db = _make_repo(tmp_path / "missing")
-    missing_db.missing_tables.add("graphsearch_test.Index_D_Person")
-    with pytest.raises(FileNotFoundError, match="Required patch table"):
-        missing_repo.generate_patch_files(
-            source_engine    = "coresrv",
-            target_engine    = "coresrv",
-            table_specs      = [_doc_spec()],
-            schema_overrides = SCHEMA_OVERRIDES,
-        )
-    assert list((tmp_path / "missing" / "runs").iterdir()) == []
 
 # Public Function: Verify consecutive zero-row runs receive isolated roots with both expected children.
 def test_generation_uses_unique_run_directories(tmp_path) -> None:
@@ -665,3 +761,247 @@ def test_chunk_progress_advances_once_by_actual_retrieved_rows(tmp_path) -> None
     assert progress.updates == [(7, 2), (7, 1)]
     assert sum(advance for _task_id, advance in progress.updates) == len(rows)
     assert len(db.read_calls) == 2
+
+# Public Function: Verify plain progress logs exact start and final row totals without a Rich live display.
+@pytest.mark.parametrize(("total", "completion"), [(2, "completed 2/2 rows (100.0%)"), (None, "completed 2 rows (total unknown)")])
+def test_plain_progress_logs_known_and_unknown_completion(total, completion) -> None:
+    messages = []
+    progress = implementation_module._PlainProgress(
+        log   = lambda color, message: messages.append(message),
+        clock = lambda: 0.0,
+    )
+
+    # Two actual row advances are accumulated immediately, while the fixed clock suppresses periodic entries.
+    task_id = progress.add_task("Index_D_Person: INSERT forward", total=total)
+    progress.update(task_id, advance=1)
+    progress.update(task_id, advance=1)
+    progress.complete_task(task_id)
+    progress.complete_task(task_id)
+
+    # Start and idempotent completion each occur once, with no bar rendering or interval sleeping required.
+    assert messages[0].endswith("Index_D_Person: INSERT forward: started; total=" + (
+        "2 rows" if total is not None else "unknown"
+    ))
+    assert sum("completed" in message for message in messages) == 1
+    assert messages[-1].endswith(f"Index_D_Person: INSERT forward: {completion}")
+    assert all("processed" not in message for message in messages)
+
+# Public Function: Verify auto observes stdout's TTY status and interactive/log override it explicitly.
+def test_output_mode_resolution_and_validation(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(implementation_module.sys.stdout, "isatty", lambda: False)
+
+    # Redirected auto output is plain, whereas an explicit interactive request remains live and forced.
+    redirected_repo, _db = _make_repo(tmp_path / "redirected")
+    forced_repo, _db = _make_repo(tmp_path / "forced", output_mode="interactive")
+    assert redirected_repo.effective_output_mode == "log"
+    assert isinstance(redirected_repo._create_progress(), implementation_module._PlainProgress)
+    assert forced_repo.effective_output_mode == "interactive"
+    assert isinstance(forced_repo._create_progress(), implementation_module.Progress)
+
+    # A real terminal enables the legacy live bars automatically, and invalid modes fail at construction.
+    monkeypatch.setattr(implementation_module.sys.stdout, "isatty", lambda: True)
+    terminal_repo, _db = _make_repo(tmp_path / "terminal")
+    assert terminal_repo.effective_output_mode == "interactive"
+    with pytest.raises(ValueError, match="output_mode must be one of"):
+        _make_repo(tmp_path / "invalid", output_mode="silent")
+
+# Public Function: Verify timestamps are opt-in and use the shared local ISO-like message prefix.
+def test_adapter_timestamp_prefix_is_opt_in(tmp_path, monkeypatch) -> None:
+    printed = []
+    monkeypatch.setattr(implementation_module.rich, "print", lambda value: printed.append(str(value)))
+    plain_repo, _db = _make_repo(tmp_path / "plain")
+    timed_repo, _db = _make_repo(tmp_path / "timed", include_timestamps=True)
+
+    # The unchanged default carries no date, while enabled messages prefix one local timestamp and text.
+    plain_repo._log("cyan", "Status message")
+    timed_repo._log("cyan", "Status message")
+    assert printed[0] == "[cyan]Status message[/cyan]"
+    assert re.fullmatch(
+        r"\[cyan]\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} Status message\[/cyan]",
+        printed[1],
+    )
+
+# Public Function: Verify output presentation options cannot alter any generated SQL statement byte.
+def test_generation_sql_is_identical_across_output_options(tmp_path) -> None:
+    default_repo, default_db = _make_repo(tmp_path / "default")
+    option_repo, option_db = _make_repo(
+        tmp_path / "options",
+        output_mode        = "log",
+        include_timestamps = True,
+    )
+    for db in (default_db, option_db):
+        db.count_results = [1, 0, 0]
+        db.chunk_results = [
+            [("Person", "p2", "new title", 0)],
+            [("Person", "p2")],
+        ]
+
+    # Both fakes return identical rows while one run exercises redirected plain logs with timestamps.
+    default_root = default_repo.generate_patch_files(
+        source_engine    = "coresrv",
+        target_engine    = "coresrv",
+        table_specs      = [_doc_spec()],
+        schema_overrides = SCHEMA_OVERRIDES,
+    )
+    option_root = option_repo.generate_patch_files(
+        source_engine    = "coresrv",
+        target_engine    = "coresrv",
+        table_specs      = [_doc_spec()],
+        schema_overrides = SCHEMA_OVERRIDES,
+    )
+
+    # Both directions retain identical decompressed SQL bytes despite different roots and presentation.
+    for child in ("patch", "rollback"):
+        default_paths = sorted((default_root / child).glob("*.sql.gz"))
+        option_paths = sorted((option_root / child).glob("*.sql.gz"))
+        assert [path.name for path in default_paths] == [path.name for path in option_paths]
+        assert len(default_paths) == 1
+        for default_path, option_path in zip(default_paths, option_paths):
+            assert default_path.read_bytes() != b""
+            assert _read_gzip(default_path).encode("utf-8") == _read_gzip(option_path).encode("utf-8")
+
+# Public Function: Verify exact physical exclusions trim, deduplicate, and include the shared page profile.
+@pytest.mark.parametrize("script_module", [create_patch_script, apply_patch_script])
+def test_table_exclusions_are_exact_and_include_page_profile(script_module) -> None:
+    specs = _object_type_filter_specs()
+    course_link = "Index_D_Course_L_Lecture_T_SEM"
+
+    # Duplicate padded input removes only the named link and preserves its document and all other families.
+    filtered = script_module._filter_excluded_tables(specs, f" {course_link}, {course_link} ")
+    assert [MySQLIndexDeploy._table_name(spec) for spec in filtered] == [
+        "Index_D_Course",
+        "Index_D_Person",
+        "Data_N_Object_T_PageProfile",
+    ]
+
+    # Unlike object-type exclusion, an exact page-profile request deliberately removes that shared table.
+    without_profile = script_module._filter_excluded_tables(
+        specs,
+        " Data_N_Object_T_PageProfile,Data_N_Object_T_PageProfile ",
+    )
+    assert all(spec.table_type != "page_profile" for spec in without_profile)
+    assert script_module._filter_excluded_tables(specs, None) == specs
+
+# Public Function: Verify unknown tables fail even when names overlap earlier object-type exclusion.
+@pytest.mark.parametrize("script_module", [create_patch_script, apply_patch_script])
+def test_table_exclusions_validate_original_specs_and_compose_safely(script_module) -> None:
+    original_specs = _object_type_filter_specs()
+    with pytest.raises(ValueError, match="Unknown or undiscovered table.*MissingTable"):
+        script_module._filter_excluded_tables(
+            original_specs,
+            "Index_D_Course,MissingTable",
+            original_specs = original_specs,
+        )
+
+    # Removing Course first does not make its known link unknown to the subsequent exact-table filter.
+    filtered = script_module._filter_excluded_object_types(original_specs, "Course")
+    filtered = script_module._filter_excluded_tables(
+        filtered,
+        "Index_D_Course_L_Lecture_T_SEM, Index_D_Person",
+        original_specs = original_specs,
+    )
+
+    # Object/table exclusions form a union, and a later single-table selection cannot re-include a removed spec.
+    assert [spec.table_type for spec in filtered] == ["page_profile"]
+    single_table = [
+        spec for spec in filtered
+        if MySQLIndexDeploy._table_name(spec) == "Index_D_Person"
+    ]
+    assert single_table == []
+
+# Public Function: Verify the generated apply handoff retains normalized object and table exclusions.
+def test_apply_handoff_preserves_exclusions(tmp_path) -> None:
+    command = create_patch_script._build_apply_handoff(
+        tmp_path / "run",
+        raw_object_exclusions = " Person, Course,Person ",
+        raw_table_exclusions  = (
+            " Data_N_Object_T_PageProfile,Index_D_Course_L_Lecture_T_SEM,"
+            "Data_N_Object_T_PageProfile "
+        ),
+    )
+
+    # Both options are copyable, sorted, trimmed, and deduplicated so apply cannot widen generated scope.
+    assert "--exclude-object-types Course,Person" in command
+    assert (
+        "--exclude-tables Data_N_Object_T_PageProfile,Index_D_Course_L_Lecture_T_SEM"
+        in command
+    )
+    assert command.count("--exclude-object-types") == 1
+    assert command.count("--exclude-tables") == 1
+
+# Public Function: Verify the public report remains fresh and inspectable after an all-ignored generation run.
+def test_all_ignored_generation_keeps_empty_root_and_public_report(tmp_path) -> None:
+    repo, db = _make_repo(tmp_path, patch_max_rows=1)
+    db.count_results = [2]
+
+    # A single overflowing selection reaches normal completion without files or processed-table credit.
+    patch_root = repo.generate_patch_files(
+        source_engine    = "coresrv",
+        target_engine    = "coresrv",
+        table_specs      = [_doc_spec()],
+        schema_overrides = SCHEMA_OVERRIDES,
+    )
+
+    # Empty patch/rollback children remain useful evidence and the ignored reason prevents a false success claim.
+    assert (patch_root / "patch").is_dir()
+    assert (patch_root / "rollback").is_dir()
+    assert list(patch_root.glob("*/*.sql.gz")) == []
+    assert repo.last_generation_report.selected_tables == 1
+    assert repo.last_generation_report.completed_tables == 0
+    assert repo.last_generation_report.ignored_tables["Index_D_Person"].startswith("INSERT=2 >")
+
+# Public Function: Verify UTF-8 output logs capture shared script/adapter output and flush after exceptions.
+def test_output_log_captures_progress_warning_summary_and_exception(tmp_path) -> None:
+    log_path = tmp_path / "new" / "nested" / "operator.log"
+    create_patch_script._configure_output_log(log_path, output_mode="log")
+    repo, _db = _make_repo(
+        tmp_path / "repo",
+        output_mode = "log",
+        console     = create_patch_script.console,
+    )
+    report = implementation_module.GenerationReport(selected_tables=1)
+    report.ignore("Index_D_Person", "INSERT=2,067,274 > patch_max_rows=1,000,000")
+    repo.last_generation_report = report
+
+    # Internal Function: Emit shared Rich content and final summary before raising an expected test failure.
+    @create_patch_script._capture_output_log
+    def _write_log_then_fail():
+        create_patch_script._print("📋 Script marker")
+        repo._log("bold yellow", f"⚠️ IGNORED Index_D_Person: {report.ignored_tables['Index_D_Person']}")
+        progress = repo._create_progress()
+        task_id = progress.add_task("Index_D_Person: INSERT forward", total=None)
+        progress.update(task_id, advance=2)
+        progress.complete_task(task_id)
+        create_patch_script._print_generation_summary(report, dry_run=False)
+        raise RuntimeError("expected test failure")
+
+    # The decorator preserves the exception while its finally block writes parent directories and UTF-8 text.
+    with pytest.raises(RuntimeError, match="expected test failure"):
+        _write_log_then_fail()
+    logged = log_path.read_text(encoding="utf-8")
+    assert log_path.parent.is_dir()
+    assert "📋 Script marker" in logged
+    assert "⚠️ IGNORED Index_D_Person" in logged
+    assert "INSERT=2,067,274 > patch_max_rows=1,000,000" in logged
+    assert "INSERT forward: completed 2 rows" in logged
+    assert "Run summary" in logged
+    assert "\x1b" not in logged
+    assert create_patch_script._output_log_path is None
+
+# Public Function: Verify both real Rich consoles accept timestamp mode and finalize their logs.
+@pytest.mark.parametrize("script_module", [create_patch_script, apply_patch_script])
+def test_script_timestamp_console_is_runtime_compatible(script_module, tmp_path, monkeypatch) -> None:
+    log_path = tmp_path / script_module.__name__.rsplit(".", maxsplit=1)[-1] / "timestamps.log"
+    monkeypatch.setattr(script_module, "_include_timestamps", True)
+    script_module._configure_output_log(log_path, output_mode="log")
+
+    # Exercise the installed Rich API directly rather than asserting constructor options introspectively.
+    script_module._print("Timestamp console smoke marker")
+    script_module._save_output_log()
+
+    # Constructor-level log configuration adds the timestamp without log_time/log_path call kwargs.
+    logged = log_path.read_text(encoding="utf-8")
+    assert "Timestamp console smoke marker" in logged
+    assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", logged)
+    assert "\x1b" not in logged
+    assert script_module._output_log_path is None
