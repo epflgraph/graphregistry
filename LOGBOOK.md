@@ -83,3 +83,6 @@
             ]
         ),
         ```
+
+### December
+- Why's this course "MICRO-110: Probability & statistics for engineers" so different in test and prod in Course-Course?
