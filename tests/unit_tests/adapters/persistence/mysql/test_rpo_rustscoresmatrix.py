@@ -1,10 +1,23 @@
 # graphregistry/tests/unit_tests/adapters/persistence/mysql/test_rpo_rustscoresmatrix.py
-"""Verify _RUST extraction, canonicalization, and transactional lifecycle SQL."""
+# Verify typed _RUST extraction, catalog validation, domain routing, canonicalization,
+# and transactional lifecycle SQL using in-memory database and configuration fakes.
+# The schema assertions keep every native table isolated from legacy matrix writes.
 from __future__ import annotations
 from pathlib import Path
 import pytest
-from graphregistry.adapters.persistence.mysql.repositories.rpo_rustscoresmatrix import AS_RUST_TABLE, GBC_RUST_TABLE, MySQLRustScoresMatrixRepository
+from graphregistry.adapters.persistence.mysql.repositories.rpo_rustscoresmatrix import (
+    AS_RUST_TABLE,
+    EDUCATION_AS_RUST_TABLE,
+    EDUCATION_GBC_RUST_TABLE,
+    GBC_RUST_TABLE,
+    ONTOLOGY_AS_RUST_TABLE,
+    ONTOLOGY_GBC_RUST_TABLE,
+    RESEARCH_AS_RUST_TABLE,
+    RESEARCH_GBC_RUST_TABLE,
+    MySQLRustScoresMatrixRepository,
+)
 from graphregistry.domain.models.pipeline.mdl_scores import CoursePairScore
+from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
 
 # Capture transactional statements and their literal parameter dictionaries while
 # providing the SQLAlchemy context-manager surface used by the publication method.
@@ -26,7 +39,7 @@ class FakeConnection:
         del exc_type, exc_value, traceback
         return False
 
-    # Public Method: Record textual SQL and positional/execmany parameter payloads.
+    # Public Method: Record textual SQL and positional or execmany parameter payloads.
     def execute(self, statement, parameters=None):
         self.calls.append((str(statement), parameters))
 
@@ -44,20 +57,20 @@ class FakeEngine:
     def begin(self):
         return self.connection
 
-# Return fixed active associations and expose extraction plus engine-call history.
+# Return configurable extraction rows and expose read plus engine-call history.
 #==================#
 # Class Definition #
 #==================#
 class FakeGraphDB:
 
-    # Public Method: Initialize source rows, the fake engine, and optional calls.
+    # Public Method: Initialize typed source rows, the fake engine, and call logs.
     def __init__(self) -> None:
         self.engine = FakeEngine()
         self.read_calls = []
         self.engine_calls = []
-        self.query_results = [('CS-422', 'x', 0.8)]
+        self.query_results = [('Course', 'CS-422', 'x', 0.8)]
 
-    # Public Method: Return one Course association independent of query rendering.
+    # Public Method: Record each parameterized query and return its configured rows.
     def execute_query(self, **kwargs):
         self.read_calls.append(kwargs)
         return self.query_results
@@ -67,89 +80,172 @@ class FakeGraphDB:
         self.engine_calls.append(engine_name)
         return self.engine
 
-# Resolve all cache work to fixed test names without reading global configuration.
+# Resolve cache and every requested catalog type without reading global configuration.
 #==================#
 # Class Definition #
 #==================#
 class FakeSchemaResolver:
 
+    # Public Method: Initialize a log that proves generic validation resolved its type.
+    def __init__(self) -> None:
+        self.object_types = []
+
     # Public Method: Return the core MySQL engine and isolated graph-cache schema.
     def for_graph_cache(self):
         return ('coresrv', 'graph_cache')
 
-    # Public Method: Resolve Course catalog checks to the registry node schema.
+    # Public Method: Resolve any supplied object type to the registry node schema.
     def for_object_type(self, object_type):
-        assert object_type == 'Course'
+        self.object_types.append(object_type)
         return ('coresrv', 'graph_registry')
 
-# Public Function: Build a repository whose batch size is small enough to expose
-# accidental splitting and whose calls remain completely in memory.
-def _repository():
-    db = FakeGraphDB()
-    return MySQLRustScoresMatrixRepository(
-        db               = db,
-        schema_resolver  = FakeSchemaResolver(),
-        write_batch_size = 1000,
-    ), db
+# Carry only explicit scored-edge mappings so tests can distinguish configured routing
+# from the implicit Education fallback used for ordinary unmapped type pairs.
+#==================#
+# Class Definition #
+#==================#
+class FakeScoresConfig:
 
-# Public Function: Build one valid pair while allowing orientation-specific tests
-# to swap endpoints and norms without duplicating unrelated fixture values.
-def _pair(from_id='CS-422', to_id='CS-423'):
+    # Public Method: Initialize known Course and Research matrix-domain mappings.
+    def __init__(self) -> None:
+        self.settings = {
+            'scored_edge_tuple_to_class_mapping': {
+                ('Course', 'Course')     : 'education',
+                ('Person', 'Publication'): 'research',
+            },
+        }
+
+# Public Function: Build a repository whose optional scores configuration preserves
+# backward-compatible construction and whose calls remain completely in memory.
+def _repository(scores_config=None):
+    db = FakeGraphDB()
+    resolver = FakeSchemaResolver()
+    repository = MySQLRustScoresMatrixRepository(
+        db               = db,
+        schema_resolver  = resolver,
+        scores_config    = scores_config,
+        write_batch_size = 1000,
+    )
+    return repository, db, resolver
+
+# Public Function: Build one valid typed pair while allowing orientation-specific tests
+# to change endpoint IDs, types, norms, and weight sums without duplicating score data.
+def _pair(
+    from_id='CS-422',
+    to_id='CS-423',
+    from_type='Course',
+    to_type='Course',
+    from_weight_sum=8.0,
+    to_weight_sum=10.0,
+):
     return CoursePairScore(
+        from_object_type  = from_type,
         from_object_id    = from_id,
+        to_object_type    = to_type,
         to_object_id      = to_id,
         raw_score         = 2.0,
         n_shared_concepts = 4,
         from_norm         = 2.0,
         to_norm           = 5.0,
+        from_weight_sum   = from_weight_sum,
+        to_weight_sum     = to_weight_sum,
         score             = 0.2,
     )
 
-# Public Function: Verify extraction filters active rows and the concept threshold
-# without imposing legacy to_process filtering on nearest-neighbour candidates.
-def test_load_course_scores_uses_complete_active_course_vectors() -> None:
-    repository, db = _repository()
+# Public Function: Build a typed family directly; canonicalization remains repository
+# behavior so tests may deliberately supply a reverse-order pair.
+def _types(from_type, to_type):
+    return EdgeTypePair(from_object_type=from_type, to_object_type=to_type)
 
-    # Mapping yields the source identifiers and score represented by the fake row.
+# Public Function: Verify Course extraction filters active rows through named binds and
+# retains complete typed candidates without legacy to_process restrictions.
+def test_load_course_scores_uses_complete_active_course_vectors() -> None:
+    repository, db, _resolver = _repository()
+
+    # Mapping yields the type, identifiers, and score represented by the fake row.
     rows = repository.load_course_scores(0.15, actions=('print',))
 
-    # The generated query preserves every Course candidate but excludes tombstones.
-    query = db.read_calls[0]['query']
-    assert "object_type = 'Course'" in query
-    assert 'deleted = 0' in query
-    assert 'score >= 0.15' in query
-    assert 'to_process' not in query
+    # The generated query preserves Course candidates via parameters and excludes only
+    # tombstoned or sub-threshold associations, not unprocessed nearest neighbours.
+    call = db.read_calls[0]
+    assert 'SELECT object_type, object_id, concept_id, score' in call['query']
+    assert 'object_type IN (:object_type_0)' in call['query']
+    assert 'deleted = 0' in call['query']
+    assert 'score >= :min_concept_score' in call['query']
+    assert 'to_process' not in call['query']
+    assert 'ORDER BY' not in call['query']
+    assert call['params']['object_type_0'] == 'Course'
+    assert call['params']['min_concept_score'] == pytest.approx(0.15)
+    assert rows[0].object_type == 'Course'
     assert rows[0].object_id == 'CS-422'
     assert rows[0].score == pytest.approx(0.8)
 
-# Public Function: Verify explicit source validation accepts active registry
-# courses, independently of whether they have qualifying concept associations.
+# Public Function: Verify one generic extraction query canonicalizes and de-duplicates
+# endpoint types while mapping actual database types into every domain association.
+def test_load_object_scores_binds_canonical_unique_types() -> None:
+    repository, db, _resolver = _repository()
+    db.query_results = [
+        ('Person', 'P-1', 'x', 0.8),
+        ('Publication', 'D-1', 'y', 0.6),
+    ]
+
+    # Reverse input still reads canonical Person,Publication populations together.
+    rows = repository.load_object_scores(_types('Publication', 'Person'), 0.25, actions=('eval',))
+
+    # Both types share one read and one threshold bind, while output order follows SQL.
+    call = db.read_calls[0]
+    assert len(db.read_calls) == 1
+    assert ':object_type_0, :object_type_1' in call['query']
+    assert call['params']['object_type_0'] == 'Person'
+    assert call['params']['object_type_1'] == 'Publication'
+    assert call['params']['min_concept_score'] == pytest.approx(0.25)
+    assert [(row.object_type, row.object_id) for row in rows] == [('Person', 'P-1'), ('Publication', 'D-1')]
+
+# Public Function: Verify explicit Course source validation accepts active registry
+# nodes through generic delegation even when they have no qualifying associations.
 def test_validate_course_sources_uses_active_registry_catalog() -> None:
-    repository, db = _repository()
+    repository, db, resolver = _repository()
     db.query_results = [('CS-422',), ('MICRO-110',)]
 
-    # These catalog rows prove source validity even though no vector rows are
-    # involved in this query; the parameters remain named SQL bind values.
+    # These catalog rows prove source validity; type and IDs remain named SQL binds.
     repository.validate_course_sources(('CS-422', 'MICRO-110'), actions=('print',))
     call = db.read_calls[-1]
     assert 'Nodes_N_Object' in call['query']
     assert 'record_deleted = 0' in call['query']
+    assert call['params']['source_object_type'] == 'Course'
     assert call['params']['source_0'] == 'CS-422'
     assert call['params']['source_1'] == 'MICRO-110'
+    assert resolver.object_types == ['Course']
 
     # A missing catalog result is rejected before any scoring or publication.
     db.query_results = [('CS-422',)]
     with pytest.raises(ValueError, match='MICRO-110'):
         repository.validate_course_sources(('CS-422', 'MICRO-110'), actions=('eval',))
 
-# Public Function: Verify both orientations collapse to one canonical pair and
-# each matrix receives a tombstone update followed by its own batch upsert.
+# Public Function: Verify validation resolves the supplied non-Course source type and
+# returns without a query for an empty explicit source selection.
+def test_validate_object_sources_uses_requested_type_and_empty_guard() -> None:
+    repository, db, resolver = _repository()
+    db.query_results = [('P-1',)]
+
+    # A real Person lookup uses the same active catalog behavior as Course validation.
+    repository.validate_object_sources('Person', ('P-1',), actions=('eval',))
+    assert resolver.object_types == ['Person']
+    assert db.read_calls[0]['params']['source_object_type'] == 'Person'
+
+    # Empty explicit input is valid and does not add another resolver or database call.
+    repository.validate_object_sources('Publication', (), actions=('eval',))
+    assert resolver.object_types == ['Person']
+    assert len(db.read_calls) == 1
+
+# Public Function: Verify both Course orientations collapse to one canonical pair and
+# each matrix receives a typed tombstone update followed by its own batch upsert.
 def test_publish_deduplicates_orientations_and_updates_both_rust_tables() -> None:
-    repository, db = _repository()
+    repository, db, _resolver = _repository()
     reverse = _pair('CS-423', 'CS-422')
 
     # Opposite top-N orientations carry equal score evidence and must not create
-    # duplicate undirected cache rows.
+    # duplicate undirected cache rows under their typed four-column key.
     persisted = repository.publish_course_pairs(
         [_pair(), reverse], ('CS-422', 'CS-423'), actions=('commit',),
     )
@@ -163,59 +259,203 @@ def test_publish_deduplicates_orientations_and_updates_both_rust_tables() -> Non
     assert GBC_RUST_TABLE in calls[2][0] and 'INSERT' in calls[2][0]
     assert AS_RUST_TABLE in calls[3][0] and 'INSERT' in calls[3][0]
 
-    # The first inserted canonical row retains raw score and shared support; the
-    # second table additionally receives normalized cosine and raw_score fields.
-    assert calls[2][1][0]['from_object_id'] == 'CS-422'
-    assert calls[2][1][0]['raw_score'] == pytest.approx(2.0)
+    # Actual endpoint types are bound with every projection; GBC retains raw support
+    # and AS additionally receives normalized cosine plus its raw_score numerator.
+    first_row = calls[2][1][0]
+    assert first_row['from_object_type'] == 'Course'
+    assert first_row['to_object_type'] == 'Course'
+    assert first_row['from_object_id'] == 'CS-422'
+    assert first_row['raw_score'] == pytest.approx(2.0)
+    assert ':from_object_type, :from_object_id, :to_object_type, :to_object_id' in calls[2][0]
+    assert "VALUES ('Course'" not in calls[2][0]
     assert calls[3][1][0]['score'] == pytest.approx(0.2)
     assert calls[3][1][0]['raw_score'] == pytest.approx(2.0)
     assert calls[3][1][0]['n_concepts_in_common'] == 4
 
-# Public Function: Verify an empty fresh result still invalidates both affected
+# Public Function: Verify same-type canonicalization swaps all endpoint-dependent
+# normalization evidence, while cross-type IDs retain their canonical orientation.
+def test_canonical_pairs_swap_same_type_evidence_without_reordering_cross_types() -> None:
+    same_type = _pair('CS-423', 'CS-422')
+    canonical_same = MySQLRustScoresMatrixRepository._canonical_pairs([same_type])[0]
+
+    # Reversing lexical IDs moves both norms and both optional weight sums with them.
+    assert canonical_same.from_object_id == 'CS-422'
+    assert canonical_same.to_object_id == 'CS-423'
+    assert canonical_same.from_norm == pytest.approx(5.0)
+    assert canonical_same.to_norm == pytest.approx(2.0)
+    assert canonical_same.from_weight_sum == pytest.approx(10.0)
+    assert canonical_same.to_weight_sum == pytest.approx(8.0)
+
+    # Cross-type direction is semantic even when lexical ID order points the other way.
+    cross_type = _pair('Z-course', 'A-person', from_type='Course', to_type='Person')
+    canonical_cross = MySQLRustScoresMatrixRepository._canonical_pairs([cross_type])[0]
+    assert canonical_cross.from_object_id == 'Z-course'
+    assert canonical_cross.to_object_id == 'A-person'
+    assert canonical_cross.from_norm == pytest.approx(2.0)
+    assert canonical_cross.to_weight_sum == pytest.approx(10.0)
+
+# Public Function: Verify configured Person,Publication persistence selects Research
+# tables and focused cross-type tombstones affect only the canonical from endpoint.
+def test_research_pair_routing_and_focused_tombstone_scope() -> None:
+    repository, db, _resolver = _repository(FakeScoresConfig())
+    pair = _pair('P-1', 'D-1', from_type='Person', to_type='Publication')
+
+    # An empty focused refresh first proves destination resolution does not depend on
+    # fresh rows and emits only one scoped invalidation per Research table.
+    persisted = repository.publish_object_pairs(
+        [], _types('Publication', 'Person'), ('P-1',), actions=('commit',),
+    )
+    calls = db.engine.connection.calls
+    assert persisted == 0
+    assert len(calls) == 2
+    assert RESEARCH_GBC_RUST_TABLE in calls[0][0]
+    assert RESEARCH_AS_RUST_TABLE in calls[1][0]
+    for statement, parameters in calls:
+        assert 'from_object_id IN' in statement
+        assert 'to_object_id IN' not in statement
+        assert parameters['from_object_type'] == 'Person'
+        assert parameters['to_object_type'] == 'Publication'
+        assert parameters['from_source_ids'] == ('P-1',)
+
+    # A clean repository then demonstrates actual Person and Publication INSERT binds.
+    repository, db, _resolver = _repository(FakeScoresConfig())
+    persisted = repository.publish_object_pairs(
+        [pair], _types('Person', 'Publication'), ('P-1',), actions=('commit',),
+    )
+    calls = db.engine.connection.calls
+    assert persisted == 1
+    assert RESEARCH_GBC_RUST_TABLE in calls[2][0]
+    assert RESEARCH_AS_RUST_TABLE in calls[3][0]
+    for insert_call in calls[2:]:
+        assert insert_call[1][0]['from_object_type'] == 'Person'
+        assert insert_call[1][0]['to_object_type'] == 'Publication'
+
+# Public Function: Verify ordinary pairs absent from scored-edge mappings, including
+# mixed-config Course,Person, implicitly select the isolated Education destinations.
+def test_unmapped_ordinary_pair_defaults_to_education() -> None:
+    repository, db, _resolver = _repository(FakeScoresConfig())
+    pair = _pair('CS-422', 'P-1', from_type='Course', to_type='Person')
+
+    # Course,Person has no scored-edge mapping in the fake and therefore uses fallback.
+    persisted = repository.publish_object_pairs(
+        [pair], _types('Person', 'Course'), None, actions=('commit',),
+    )
+
+    # Both writes use Education and preserve canonical Course-from-Person-to types.
+    calls = db.engine.connection.calls
+    assert persisted == 1
+    assert EDUCATION_GBC_RUST_TABLE in calls[0][0]
+    assert EDUCATION_AS_RUST_TABLE in calls[1][0]
+    assert calls[0][1]['from_object_type'] == 'Course'
+    assert calls[0][1]['to_object_type'] == 'Person'
+    assert calls[2][1][0]['from_object_type'] == 'Course'
+    assert calls[2][1][0]['to_object_type'] == 'Person'
+
+# Public Function: Verify native ontology persistence is limited to Category,Category;
+# other ontology relations are rejected before acquiring a transactional engine.
+def test_ontology_routing_policy_allows_only_category_category() -> None:
+    repository, db, _resolver = _repository()
+    category_pair = _pair('C-1', 'C-2', from_type='Category', to_type='Category')
+
+    # The one supported native ontology family routes both matrix kinds to Ontology.
+    repository.publish_object_pairs(
+        [category_pair], _types('Category', 'Category'), None, actions=('commit',),
+    )
+    calls = db.engine.connection.calls
+    assert ONTOLOGY_GBC_RUST_TABLE in calls[0][0]
+    assert ONTOLOGY_AS_RUST_TABLE in calls[1][0]
+
+    # Concept relations require legacy copy flows and cannot open a native transaction.
+    repository, db, _resolver = _repository()
+    with pytest.raises(ValueError, match='Unsupported native ontology scores pair'):
+        repository.publish_object_pairs(
+            [], _types('Course', 'Concept'), None, actions=('commit',),
+        )
+    assert db.engine_calls == []
+
+# Public Function: Verify an empty Course fresh result still invalidates both affected
 # table snapshots, preventing old scores from surviving below the new threshold.
 def test_empty_refresh_tombstones_affected_pairs_without_inserts() -> None:
-    repository, db = _repository()
+    repository, db, _resolver = _repository()
 
     # No valid pairs does not mean no lifecycle work: old pairs for the requested
     # source must be marked deleted in both matrices.
     persisted = repository.publish_course_pairs([], ('CS-422',), actions=('commit',))
 
-    # Exactly one invalidation statement per table is sufficient and no engine
-    # operation beyond the shared transaction is required.
+    # Exactly one invalidation statement per table matches either same-type endpoint.
     calls = db.engine.connection.calls
     assert persisted == 0
     assert len(calls) == 2
     assert all('SET deleted = 1' in call[0] for call in calls)
     assert all('from_object_id IN' in call[0] for call in calls)
+    assert all('to_object_id IN' in call[0] for call in calls)
     assert calls[0][1]['from_source_ids'] == ('CS-422',)
 
-# Public Function: Verify full refreshes avoid expanding source binds and eval
-# publication does not even request a write engine.
+# Public Function: Verify full refreshes avoid expanding source binds and generic eval
+# publication does not even request a write engine or emit a tombstone statement.
 def test_full_scope_and_eval_write_guards() -> None:
-    repository, db = _repository()
+    repository, db, _resolver = _repository()
 
     # A full transaction invalidates every persisted Course pair in each matrix.
     repository.publish_course_pairs([_pair()], None, actions=('commit',))
     full_update = db.engine.connection.calls[0][0]
     assert 'from_source_ids' not in full_update
 
-    # Recreate clean state to prove an eval-only request has no write side effects.
-    repository, db = _repository()
-    persisted = repository.publish_course_pairs([_pair()], None, actions=('eval',))
+    # Recreate clean configured state to prove generic eval has no write side effects.
+    repository, db, _resolver = _repository(FakeScoresConfig())
+    pair = _pair('P-1', 'D-1', from_type='Person', to_type='Publication')
+    persisted = repository.publish_object_pairs(
+        [pair], _types('Person', 'Publication'), None, actions=('eval',),
+    )
     assert persisted == 0
     assert db.engine_calls == []
     assert db.engine.connection.calls == []
 
-# Public Function: Verify static initialization contains exactly the isolated raw
-# and adjusted Rust matrices, with comparison evidence and no legacy-name mutation.
+# Public Function: Verify later streamed batches retain default-invalidating wrappers
+# but skip both tombstone statements when invalidate is explicitly false.
+def test_noninvalidating_publication_only_upserts_its_fresh_batch() -> None:
+    repository, db, _resolver = _repository()
+
+    # A standalone Course wrapper still performs its default two invalidations first.
+    repository.publish_course_pairs([_pair()], None, actions=('commit',))
+    assert sum(call[0].lstrip().startswith('UPDATE') for call in db.engine.connection.calls) == 2
+    db.engine.connection.calls.clear()
+
+    # The next independent transaction writes one GBC and one AS batch, with no UPDATE.
+    persisted = repository.publish_object_pairs(
+        [_pair('CS-422', 'CS-424')], _types('Course', 'Course'), None,
+        actions=('commit',), invalidate=False,
+    )
+    calls = db.engine.connection.calls
+    assert persisted == 1
+    assert len(calls) == 2
+    assert all('INSERT' in call[0] for call in calls)
+    assert all(not call[0].lstrip().startswith('UPDATE') for call in calls)
+
+    # Later empty chunks avoid pointless transactions now that invalidation is complete.
+    repository.publish_object_pairs(
+        [], _types('Course', 'Course'), None, actions=('commit',), invalidate=False,
+    )
+    assert db.engine.connection.calls == calls
+
+# Public Function: Verify static initialization contains all isolated raw and adjusted
+# domain matrices, with typed unique keys, comparison evidence, and no legacy mutation.
 def test_rust_schema_contains_raw_and_normalized_comparison_tables() -> None:
     schema = Path(__file__).resolve().parents[5].joinpath(
         'database/init/schemas/schema_graph_cache_test.sql'
     ).read_text()
 
-    # Both names end in _RUST, keep the four-column unique pair key, and expose
-    # shared-concept support alongside their corresponding score representations.
-    for table_name in (GBC_RUST_TABLE, AS_RUST_TABLE):
+    # All six names end in _RUST, retain typed endpoint indexes and comparison evidence,
+    # and expose the raw numerator wherever the normalized AS score is persisted.
+    table_names = (
+        EDUCATION_GBC_RUST_TABLE,
+        EDUCATION_AS_RUST_TABLE,
+        RESEARCH_GBC_RUST_TABLE,
+        RESEARCH_AS_RUST_TABLE,
+        ONTOLOGY_GBC_RUST_TABLE,
+        ONTOLOGY_AS_RUST_TABLE,
+    )
+    for table_name in table_names:
         assert table_name.endswith('_RUST')
         table_start = schema.index(f'CREATE TABLE IF NOT EXISTS {table_name}')
         table_end = schema.index(';', table_start)
@@ -223,4 +463,9 @@ def test_rust_schema_contains_raw_and_normalized_comparison_tables() -> None:
         assert 'UNIQUE KEY unique_key (from_object_type,from_object_id,to_object_type,to_object_id)' in definition
         assert 'n_concepts_in_common int(10) unsigned NOT NULL' in definition
         assert 'score double NOT NULL' in definition
+        assert 'KEY type_key (from_object_type,to_object_type)' in definition
+        assert 'KEY from_object_id (from_object_id)' in definition
+        assert 'KEY to_object_id (to_object_id)' in definition
+        if table_name.endswith('_AS_RUST'):
+            assert 'raw_score double NOT NULL' in definition
     assert 'ScoresMatrix_AVG_RUST' not in schema

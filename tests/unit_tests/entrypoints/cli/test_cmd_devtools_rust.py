@@ -11,7 +11,7 @@ from graphregistry.entrypoints.cli.commands.cmd_devtools import cmd_devtools_cac
 def test_rust_command_dispatches_focused_powered_cosine(mock_builder) -> None:
     context = MagicMock()
     operations = MagicMock()
-    operations.update_course_course.return_value = RustScoresMatrixStats(
+    operations.update_object_pair.return_value = RustScoresMatrixStats(
         input_associations=20, ranked_pairs=2, persisted_pairs=0,
     )
     mock_builder.return_value = operations
@@ -26,6 +26,7 @@ def test_rust_command_dispatches_focused_powered_cosine(mock_builder) -> None:
         min_shared_concepts = 5,
         min_similarity      = 0.2,
         top_n               = 25,
+        source_batch_size   = 17,
         env                 = 'coresrv',
         verbose             = False,
         actions             = 'eval',
@@ -34,9 +35,11 @@ def test_rust_command_dispatches_focused_powered_cosine(mock_builder) -> None:
     # The command trims source IDs while preserving their requested order.
     mock_builder.assert_called_once()
     assert mock_builder.call_args.kwargs['engine_name'] == 'coresrv'
-    call = operations.update_course_course.call_args.kwargs
+    assert mock_builder.call_args.kwargs['source_batch_size'] == 17
+    call = operations.update_object_pair.call_args.kwargs
     assert call['source_object_ids'] == ('MICRO-110', 'CS-422')
     assert call['actions'] == ('eval',)
+    assert call['type_pair'].as_tuple == ('Course', 'Course')
     assert call['params'].alpha == 1.25
     assert call['params'].min_concept_score == 0.15
     assert call['params'].min_shared_concepts == 5
@@ -49,7 +52,7 @@ def test_rust_command_dispatches_focused_powered_cosine(mock_builder) -> None:
 def test_rust_command_maps_full_and_unbounded_options(mock_builder) -> None:
     context = MagicMock()
     operations = MagicMock()
-    operations.update_course_course.return_value = RustScoresMatrixStats()
+    operations.update_object_pair.return_value = RustScoresMatrixStats()
     mock_builder.return_value = operations
 
     # Full-map construction overrides only top_n/actions while retaining the tested
@@ -57,7 +60,7 @@ def test_rust_command_maps_full_and_unbounded_options(mock_builder) -> None:
     cmd_devtools_cache_scores_matrix_rust(context, top_n=0, actions='print')
 
     # None source IDs means all courses; None top_n means no truncation per source.
-    call = operations.update_course_course.call_args.kwargs
+    call = operations.update_object_pair.call_args.kwargs
     assert call['source_object_ids'] is None
     assert call['params'].top_n is None
     assert call['params'].alpha == 1.5
@@ -66,6 +69,7 @@ def test_rust_command_maps_full_and_unbounded_options(mock_builder) -> None:
     assert call['params'].min_shared_concepts == 8
     assert call['params'].min_similarity == 0.0
     assert call['actions'] == ('print',)
+    assert mock_builder.call_args.kwargs['source_batch_size'] == 128
 
 # Public Function: Verify users can still request the unweighted cosine baseline
 # without editing metric policy or invoking the legacy matrix implementation.
@@ -73,12 +77,35 @@ def test_rust_command_maps_full_and_unbounded_options(mock_builder) -> None:
 def test_rust_command_allows_disabling_idf(mock_builder) -> None:
     context = MagicMock()
     operations = MagicMock()
-    operations.update_course_course.return_value = RustScoresMatrixStats()
+    operations.update_object_pair.return_value = RustScoresMatrixStats()
     mock_builder.return_value = operations
 
     # Disabling IDF is the only change from the recommended default experiment.
     cmd_devtools_cache_scores_matrix_rust(context, idf=False, actions=('eval'))
-    call = operations.update_course_course.call_args.kwargs
+    call = operations.update_object_pair.call_args.kwargs
     assert call['params'].use_idf is False
     assert call['params'].metric == 'cosine'
     assert call['actions'] == ('eval',)
+
+# Public Function: Verify the command forwards a configured cross-type population
+# pair and its concrete node IDs instead of silently treating every type as Course.
+@patch('graphregistry.entrypoints.cli.commands.cmd_devtools.build_rust_scoresmatrix_operations')
+def test_rust_command_supports_other_type_pairs(mock_builder) -> None:
+    context = MagicMock()
+    operations = MagicMock()
+    operations.update_object_pair.return_value = RustScoresMatrixStats()
+    mock_builder.return_value = operations
+
+    # A focused research example also verifies scores_config propagation, required
+    # to route Person-Publication rows into the Research _RUST matrix family.
+    cmd_devtools_cache_scores_matrix_rust(
+        context,
+        courses          = 'person-1',
+        from_object_type = 'Person',
+        to_object_type   = 'Publication',
+        actions          = 'eval',
+    )
+    assert mock_builder.call_args.kwargs['scores_config'] is context.obj.scores_config
+    call = operations.update_object_pair.call_args.kwargs
+    assert call['type_pair'].as_tuple == ('Person', 'Publication')
+    assert call['source_object_ids'] == ('person-1',)

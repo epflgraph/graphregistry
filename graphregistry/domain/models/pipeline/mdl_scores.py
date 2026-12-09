@@ -54,17 +54,19 @@ class ScoreConsolidationParams(BaseModel):
     # Minimum number of shared concepts for two objects to be considered related.
     min_shared_concepts: int = 4
 
-# Carry one active course-concept association from MySQL into the isolated
-# numerical scorer; object type is implicit because this experimental path
-# intentionally handles Course-to-Course similarity only.
+# Carry one active object-concept association from MySQL into the isolated
+# numerical scorer. The default retains the established Course-only inputs while
+# allowing the same sparse calculation for explicitly typed object populations.
 #==================#
 # Class Definition #
 #==================#
 class CourseConceptScore(BaseModel):
     """Input association consumed by the Rust powered-cosine kernel."""
 
-    # Course and ontology identifiers are kept as domain strings until the native
-    # boundary; conversion to compact numeric indices belongs to the scorer.
+    # Object and ontology identifiers remain domain strings until the native
+    # boundary. Existing course fixtures need no type argument, and conversion to
+    # collision-safe native identifiers belongs to the scoring gateway.
+    object_type: str = 'Course'
     object_id: str
     concept_id: str
     # Detection confidence remains meaningful input and is exponentiated only
@@ -83,7 +85,7 @@ class PoweredCosineParams(BaseModel):
 
     # Cosine remains the default comparison path; the alternative metrics use
     # complete-vector sums/norms separately, and optional IDF derives concept
-    # weights from the exact active course population supplied to the scorer.
+    # weights from the exact typed object populations supplied to the scorer.
     metric: Literal['cosine', 'weighted_jaccard', 'tanimoto'] = 'cosine'
     use_idf: bool = False
     # Metric shape and input filtering control which associations contribute to
@@ -95,8 +97,8 @@ class PoweredCosineParams(BaseModel):
     top_n: int | None = Field(default=50, gt=0)
 
 # Preserve both aggregation and normalization evidence for side-by-side SQL and
-# Rust comparisons. Source and target identifiers describe scoring orientation;
-# persistence canonicalizes their lexical order for undirected matrix rows.
+# Rust comparisons. Typed source and target identifiers describe orientation;
+# legacy Course defaults keep existing callers and persistence fixtures unchanged.
 #==================#
 # Class Definition #
 #==================#
@@ -104,8 +106,11 @@ class CoursePairScore(BaseModel):
     """One exact powered-cosine result and the values needed to audit it."""
 
     # Oriented endpoints and their aggregation evidence precede the complete-vector
-    # norms and final score so every result explains its own normalization.
+    # norms and final score so every result explains its own normalization. Endpoint
+    # types default independently to Course and reflect the actual scored populations.
+    from_object_type: str = 'Course'
     from_object_id: str
+    to_object_type: str = 'Course'
     to_object_id: str
     raw_score: float = Field(ge=0, allow_inf_nan=False)
     n_shared_concepts: int = Field(ge=1)

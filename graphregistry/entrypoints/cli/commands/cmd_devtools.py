@@ -8,6 +8,7 @@ from graphregistry.common.auxfcn import print_colour
 from graphregistry.domain.models.pipeline.mdl_policies import ExpirationPolicy
 from graphregistry.domain.models.pipeline.mdl_scores import PoweredCosineParams, ScoreConsolidationParams
 from graphregistry.domain.models.pipeline.mdl_stats import PropagationStats
+from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
 from graphregistry.entrypoints.cli.commands.cmd_data import _load_json_input
 from graphregistry.entrypoints.cli.common import DEFAULT_ENV, EnvOption, VerboseOption, parse_actions
 from graphregistry.entrypoints.cli.context import CLIContext
@@ -398,32 +399,41 @@ def cmd_devtools_cache_scores_matrix(
         actions = parse_actions(actions),
     )
 
-# Public Function: Recalculate Course-to-Course neighbours through the native
-# sparse scorer and publish only the two comparison matrices ending in _RUST.
+# Public Function: Recalculate neighbours for a canonical object-type pair through
+# the sparse scorer and publish only its comparison matrices ending in _RUST.
 @app.command(name="cache-scores-matrix-rust")
 def cmd_devtools_cache_scores_matrix_rust(
     ctx: typer.Context,
-    courses: Annotated[str, typer.Option("--courses", help="Comma-separated source Course IDs; empty means all.")] = "",
+    courses: Annotated[str, typer.Option("--source-ids", "--courses", help="Comma-separated source object IDs; empty means all of the source type.")] = "",
+    from_object_type: Annotated[str, typer.Option("--from-object-type", help="Canonical source type (default: Course).")] = "Course",
+    to_object_type: Annotated[str, typer.Option("--to-object-type", help="Canonical target type (default: Course).")] = "Course",
     alpha: Annotated[float, typer.Option("--alpha", help="Positive exponent applied to every concept score.")] = 1.5,
-    idf: Annotated[bool, typer.Option("--idf/--no-idf", help="Weight concepts by inverse Course frequency (default: enabled).")] = True,
+    idf: Annotated[bool, typer.Option("--idf/--no-idf", help="Weight concepts by inverse frequency in the selected object population (default: enabled).")] = True,
     min_concept_score: Annotated[float, typer.Option("--min-concept-score", help="Minimum active object-concept score.")] = 0.1,
     min_shared_concepts: Annotated[int, typer.Option("--min-shared-concepts", help="Required distinct common concepts.")] = 8,
     min_similarity: Annotated[float, typer.Option("--min-similarity", help="Minimum normalized cosine score; 0 disables it.")] = 0.0,
     top_n: Annotated[int, typer.Option("--top-n", help="Neighbours per source; 0 keeps all valid pairs.", min=0)] = 50,
+    source_batch_size: Annotated[int, typer.Option("--source-batch-size", help="Sources scored and published per batch; smaller values limit result memory but slow execution.", min=1)] = 128,
     env: Annotated[str, EnvOption()] = DEFAULT_ENV,
     verbose: Annotated[bool, VerboseOption()] = False,
     actions: Annotated[str, typer.Option("--actions", help="Comma-separated actions: print,eval,commit.")] = "print,eval,commit",
 ) -> None:
-    """Calculate exact powered-cosine Course neighbours through the Rust engine."""
+    """Calculate exact cosine neighbours through the native Rust scorer."""
     cli_ctx: CLIContext = ctx.obj
     source_ids = tuple(course.strip() for course in courses.split(",") if course.strip()) if courses else None
     operations = build_rust_scoresmatrix_operations(
-        db            = cli_ctx.db,
-        global_config = cli_ctx.global_config,
-        engine_name   = env,
-        verbose       = verbose,
+        db                = cli_ctx.db,
+        global_config     = cli_ctx.global_config,
+        scores_config     = cli_ctx.scores_config,
+        engine_name       = env,
+        verbose           = verbose,
+        source_batch_size = source_batch_size,
     )
-    stats = operations.update_course_course(
+    stats = operations.update_object_pair(
+        type_pair = EdgeTypePair(
+            from_object_type = from_object_type,
+            to_object_type   = to_object_type,
+        ),
         params = PoweredCosineParams(
             use_idf             = idf,
             alpha               = alpha,

@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 from tabulate import tabulate
-from graphregistry.adapters.gateways.gtw_rustcoursesimilarity import RustCourseSimilarityGateway
+from graphregistry.adapters.gateways.gtw_rustobjectsimilarity import RustCourseSimilarityGateway
 from graphregistry.adapters.persistence.mysql.repositories.resolvers import DefaultSchemaResolver
 from graphregistry.adapters.persistence.mysql.repositories.rpo_rustscoresmatrix import MySQLRustScoresMatrixRepository
 from graphregistry.application.ports.repositories.prt_databaseclient import DatabaseClient

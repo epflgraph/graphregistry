@@ -1,87 +1,163 @@
 # graphregistry/adapters/persistence/mysql/repositories/rpo_rustscoresmatrix.py
-# Persist the native Course-to-Course experiment beside, never instead of, the
-# legacy matrices. Extraction reads one complete active vector snapshot, while
-# publication uses one SQLAlchemy transaction to tombstone affected old pairs and
-# upsert canonical raw and normalized rows into identically scoped _RUST tables.
+# Persist native object-type-pair scoring beside, never instead of, the legacy
+# matrices. Extraction reads one complete active vector snapshot for a canonical
+# pair; each publication call independently transactions its source batch into
+# scoped _RUST tables, with invalidation enabled only for the initial batch.
 from __future__ import annotations
 from collections.abc import Sequence
-from loguru import logger as sysmsg
+from time import perf_counter
 from graphdb.adapters.rendering.rdr_sqlquery import print_sql
+from loguru import logger as sysmsg
+from sqlalchemy import bindparam, text
 from graphregistry.application.ports.repositories.prt_databaseclient import DatabaseClient
 from graphregistry.application.ports.repositories.resolvers import SchemaResolver
+from graphregistry.common.config import ScoresConfig
 from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, CoursePairScore
+from graphregistry.domain.models.values.mdl_typepairs import ONTOLOGY_OBJECT_TYPES, EdgeTypePair
 from graphregistry.domain.types import ActionSet
-from sqlalchemy import bindparam, text
 
-# Keep table names explicit so this experimental operation cannot accidentally
-# resolve, overwrite, or trigger downstream consumers of the legacy matrices.
-GBC_RUST_TABLE = "Edges_N_Object_N_Object_T_ScoresMatrix_Education_GBC_RUST"
-AS_RUST_TABLE  = "Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS_RUST"
+# Keep destination names explicit so native experiments cannot overwrite or trigger
+# downstream consumers of legacy matrices. The original constants remain aliases of
+# the Education tables for existing Course-to-Course callers and tests.
+EDUCATION_GBC_RUST_TABLE = "Edges_N_Object_N_Object_T_ScoresMatrix_Education_GBC_RUST"
+EDUCATION_AS_RUST_TABLE  = "Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS_RUST"
+RESEARCH_GBC_RUST_TABLE  = "Edges_N_Object_N_Object_T_ScoresMatrix_Research_GBC_RUST"
+RESEARCH_AS_RUST_TABLE   = "Edges_N_Object_N_Object_T_ScoresMatrix_Research_AS_RUST"
+ONTOLOGY_GBC_RUST_TABLE  = "Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_GBC_RUST"
+ONTOLOGY_AS_RUST_TABLE   = "Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST"
+GBC_RUST_TABLE = EDUCATION_GBC_RUST_TABLE
+AS_RUST_TABLE  = EDUCATION_AS_RUST_TABLE
 
-# The adapter owns SQL and transaction mechanics only. Numerical score semantics
-# arrive as domain results; publication merely canonicalizes their undirected
-# endpoints and preserves the corresponding raw and adjusted representations.
+# The adapter owns SQL, configuration-driven routing, and transaction mechanics only.
+# Numerical score semantics arrive as typed domain results; publication canonicalizes
+# same-type undirected endpoints while preserving canonical cross-type orientation.
 #==================#
 # Class Definition #
 #==================#
 class MySQLRustScoresMatrixRepository:
 
-    # Public Method: Inject the existing database and schema-resolution ports;
-    # batch size bounds SQL execmemory payloads without splitting the transaction.
-    def __init__(self, db: DatabaseClient, schema_resolver: SchemaResolver, verbose: bool = False, write_batch_size: int = 1000) -> None:
+    # Public Method: Inject database, schema-resolution, and optional scores-domain
+    # configuration ports. Omitting scores configuration retains implicit Education
+    # routing; batch size bounds execmany payloads without splitting a transaction.
+    def __init__(
+        self,
+        db: DatabaseClient,
+        schema_resolver: SchemaResolver,
+        scores_config: ScoresConfig | None = None,
+        verbose: bool = False,
+        write_batch_size: int = 1000,
+    ) -> None:
+        # Reject invalid batches before retaining collaborators so no repository can
+        # later enter a transaction that is incapable of making insertion progress.
         if write_batch_size <= 0:
             raise ValueError("write_batch_size must be greater than zero")
         self.db = db
         self.schema_resolver = schema_resolver
+        self.scores_config = scores_config
         self.verbose = verbose
         self.write_batch_size = write_batch_size
 
-    # Internal Method: Build the active-vector query independently from source
-    # selection so nearest-neighbour targets are never lost to source filtering.
-    @staticmethod
-    def _course_scores_query(cache_schema: str, min_concept_score: float) -> str:
-        return f"""
-                    SELECT object_id, concept_id, score
+    # Public Method: Read every active qualifying concept association for the unique
+    # types in one canonical pair. Named type and threshold parameters preserve the
+    # complete candidate population while preventing values from entering SQL text.
+    def load_object_scores(
+        self,
+        type_pair: EdgeTypePair,
+        min_concept_score: float,
+        actions: ActionSet = ('commit',),
+    ) -> list[CourseConceptScore]:
+        # Canonical ordering gives cross-type extraction a deterministic type sequence;
+        # de-duplication reduces same-type families to one catalog population filter.
+        canonical = type_pair.canonical_order
+        object_types = tuple(dict.fromkeys(canonical.as_tuple))
+        engine_name, cache_schema = self.schema_resolver.for_graph_cache()
+
+        # Render one placeholder per unique type and bind the threshold independently,
+        # allowing the same query structure for same-type and cross-type extraction.
+        type_placeholders = ', '.join(f":object_type_{index}" for index in range(len(object_types)))
+        parameters = {
+            f"object_type_{index}": object_type
+            for index, object_type in enumerate(object_types)
+        }
+        parameters['min_concept_score'] = min_concept_score
+        query = f"""
+                    SELECT object_type, object_id, concept_id, score
                       FROM {cache_schema}.Edges_N_Object_N_Concept_T_FinalScores
-                     WHERE object_type = 'Course'
+                     WHERE object_type IN ({type_placeholders})
                        AND deleted = 0
-                       AND score >= {min_concept_score}
-                     ORDER BY object_id, concept_id
+                       AND score >= :min_concept_score
+
             """
 
-    # Public Method: Optionally print and then read the complete active input,
-    # mapping infrastructure tuples to domain associations without I/O in Rust.
-    def load_course_scores(self, min_concept_score: float, actions: ActionSet = ('commit',)) -> list[CourseConceptScore]:
-        engine_name, cache_schema = self.schema_resolver.for_graph_cache()
-        query = self._course_scores_query(cache_schema, min_concept_score)
+        # Avoid a database filesort because the typed gateway already sorts every
+        # object and concept deterministically. Timings distinguish extraction time
+        # from subsequent index preparation and bounded native scoring.
+        extraction_started = perf_counter()
+        sysmsg.info(
+            f"Rust {canonical.from_object_type}-to-{canonical.to_object_type}: "
+            f"loading active associations for {object_types}"
+        )
         if 'print' in actions:
             print_sql(query, title='rUsTCVec')
         rows = self.db.execute_query(
             engine_name = engine_name,
             query       = query,
+            params      = parameters,
             query_id    = 'rUsTCVec',
         )
+        sysmsg.info(
+            f"Rust {canonical.from_object_type}-to-{canonical.to_object_type}: "
+            f"loaded {len(rows):,} associations in {perf_counter() - extraction_started:.2f}s; "
+            "preparing native index"
+        )
+
+        # Map the unmodified active rows to typed domain associations for one shared
+        # iterator; index preparation happens after this adapter-visible loading phase.
         return [
-            CourseConceptScore(object_id=row[0], concept_id=row[1], score=row[2])
+            CourseConceptScore(
+                object_type = row[0],
+                object_id   = row[1],
+                concept_id  = row[2],
+                score       = row[3],
+            )
             for row in rows
         ]
 
-    # Public Method: Validate explicit sources against active registry nodes.
-    # Returning normally preserves empty-vector sources, while every missing or
-    # deleted identifier fails before the scorer or publication can run.
-    def validate_course_sources(self, source_object_ids: tuple[str, ...], actions: ActionSet = ('commit',)) -> None:
+    # Public Method: Delegate established Course vector extraction to the generic
+    # reader so old callers receive the same active-vector semantics with typed rows.
+    def load_course_scores(self, min_concept_score: float, actions: ActionSet = ('commit',)) -> list[CourseConceptScore]:
+        return self.load_object_scores(
+            EdgeTypePair(from_object_type='Course', to_object_type='Course'),
+            min_concept_score,
+            actions,
+        )
+
+    # Public Method: Validate explicit sources against active registry nodes resolved
+    # from their actual object type. Empty selections need no catalog query; missing
+    # or deleted IDs fail before scoring while valid empty-vector sources remain valid.
+    def validate_object_sources(
+        self,
+        source_object_type: str,
+        source_object_ids: tuple[str, ...],
+        actions: ActionSet = ('commit',),
+    ) -> None:
+        # An empty source request is valid and must not generate an empty IN query.
         if not source_object_ids:
             return
-        engine_name, registry_schema = self.schema_resolver.for_object_type('Course')
+        engine_name, registry_schema = self.schema_resolver.for_object_type(source_object_type)
+
+        # Keep the type and all identifiers in named parameters while retaining the
+        # authoritative active-node lookup used by the original Course implementation.
         placeholders = ', '.join(f":source_{index}" for index in range(len(source_object_ids)))
         parameters = {
             f"source_{index}": source_id
             for index, source_id in enumerate(source_object_ids)
         }
+        parameters['source_object_type'] = source_object_type
         query = f"""
                     SELECT object_id
                       FROM {registry_schema}.Nodes_N_Object
-                     WHERE object_type = 'Course'
+                     WHERE object_type = :source_object_type
                        AND object_id IN ({placeholders})
                        AND record_deleted = 0
             """
@@ -93,66 +169,130 @@ class MySQLRustScoresMatrixRepository:
             params      = parameters,
             query_id    = 'rUsTCatV',
         )
+
+        # Compare the complete requested ID set with active catalog results and report
+        # every absent identifier in one deterministic error before any native scoring.
         found = {row[0] for row in rows}
         missing = sorted(set(source_object_ids).difference(found))
         if missing:
-            raise ValueError(f"Unknown or deleted Course IDs: {missing}")
+            raise ValueError(f"Unknown or deleted {source_object_type} IDs: {missing}")
 
-    # Internal Method: Collapse opposite directed top-N orientations into one
-    # undirected row, swapping norms whenever lexical endpoint order is reversed.
+    # Public Method: Preserve Course catalog validation through the generalized port.
+    def validate_course_sources(self, source_object_ids: tuple[str, ...], actions: ActionSet = ('commit',)) -> None:
+        return self.validate_object_sources('Course', source_object_ids, actions)
+
+    # Internal Method: Collapse opposite orientations only when their typed endpoints
+    # are identical after same-type ID ordering. Cross-type rows retain canonical
+    # orientation, and duplicates are removed solely by exact typed four-column keys.
     @staticmethod
     def _canonical_pairs(pairs: Sequence[CoursePairScore]) -> list[CoursePairScore]:
-        canonical: dict[tuple[str, str], CoursePairScore] = {}
+        canonical: dict[tuple[str, str, str, str], CoursePairScore] = {}
         for pair in pairs:
-            if pair.from_object_id <= pair.to_object_id:
-                normalized = pair
-            else:
+            # Same-type undirected rows use lexical object IDs and must reverse every
+            # endpoint-dependent norm and weight sum when that ordering swaps endpoints.
+            normalized = pair
+            if pair.from_object_type == pair.to_object_type and pair.from_object_id > pair.to_object_id:
                 normalized = pair.model_copy(update={
-                    'from_object_id' : pair.to_object_id,
-                    'to_object_id'   : pair.from_object_id,
-                    'from_norm'      : pair.to_norm,
-                    'to_norm'        : pair.from_norm,
+                    'from_object_id'  : pair.to_object_id,
+                    'to_object_id'    : pair.from_object_id,
+                    'from_norm'       : pair.to_norm,
+                    'to_norm'         : pair.from_norm,
+                    'from_weight_sum' : pair.to_weight_sum,
+                    'to_weight_sum'   : pair.from_weight_sum,
                 })
-            canonical.setdefault((normalized.from_object_id, normalized.to_object_id), normalized)
+
+            # The typed key prevents equal IDs from different populations from being
+            # conflated; setdefault deterministically retains the first exact duplicate.
+            key = (
+                normalized.from_object_type,
+                normalized.from_object_id,
+                normalized.to_object_type,
+                normalized.to_object_id,
+            )
+            canonical.setdefault(key, normalized)
         return list(canonical.values())
 
-    # Internal Method: Mark every affected persisted pair stale before fresh rows
-    # replace their flags. SQLAlchemy expanding binds keep arbitrary IDs literal-safe.
+    # Internal Method: Resolve both isolated matrix destinations from canonical types.
+    # Configured ordinary pairs use their mapped domain and unknown ordinary pairs
+    # default to Education; only Category,Category may use native ontology matrices.
+    def _rust_table_names(self, type_pair: EdgeTypePair) -> tuple[str, str]:
+        canonical = type_pair.canonical_order
+        canonical_types = canonical.as_tuple
+
+        # Ontology relations other than Category,Category require legacy copy flows and
+        # therefore cannot be accepted as native object-concept scoring destinations.
+        if any(object_type in ONTOLOGY_OBJECT_TYPES for object_type in canonical_types):
+            if canonical_types != ('Category', 'Category'):
+                raise ValueError(f"Unsupported native ontology scores pair: {canonical_types}")
+            domain = 'ontology'
+        else:
+            # Configuration selects known Education or Research families; implicit
+            # Education also covers mixed ordinary pairs absent from scored-edge config.
+            mapping = {}
+            if self.scores_config is not None:
+                mapping = self.scores_config.settings.get('scored_edge_tuple_to_class_mapping', {})
+            domain = mapping.get(canonical_types, 'education')
+
+        # Domain title casing and matrix kind preserve the established table convention.
+        return (
+            f"Edges_N_Object_N_Object_T_ScoresMatrix_{domain.title()}_GBC_RUST",
+            f"Edges_N_Object_N_Object_T_ScoresMatrix_{domain.title()}_AS_RUST",
+        )
+
+    # Internal Method: Tombstone only the requested canonical type pair. Full refreshes
+    # affect all its rows; focused same-type refreshes match either endpoint, whereas
+    # canonical cross-type refreshes restrict only their from-type source endpoint.
     @staticmethod
-    def _tombstone_affected(connection, table_path: str, source_object_ids: tuple[str, ...] | None) -> None:
+    def _tombstone_affected(
+        connection,
+        table_path: str,
+        type_pair: EdgeTypePair,
+        source_object_ids: tuple[str, ...] | None,
+    ) -> None:
+        canonical = type_pair.canonical_order
+        parameters = {
+            'from_object_type' : canonical.from_object_type,
+            'to_object_type'   : canonical.to_object_type,
+        }
         statement = text(f"""
             UPDATE {table_path}
                SET deleted = 1, to_process = 1
-             WHERE from_object_type = 'Course'
-               AND to_object_type = 'Course'
+             WHERE from_object_type = :from_object_type
+               AND to_object_type = :to_object_type
         """)
-        parameters = {}
+
+        # Add expanding source binds only for focused refreshes. The same-type OR
+        # condition preserves undirected lifecycle behavior without broadening other
+        # pairs; cross-type IDs apply exclusively to the canonical source endpoint.
         if source_object_ids is not None:
+            source_filter = "AND from_object_id IN :from_source_ids"
+            expanding_binds = [bindparam('from_source_ids', expanding=True)]
+            parameters['from_source_ids'] = source_object_ids
+            if canonical.from_object_type == canonical.to_object_type:
+                source_filter = (
+                    "AND (from_object_id IN :from_source_ids "
+                    "OR to_object_id IN :to_source_ids)"
+                )
+                expanding_binds.append(bindparam('to_source_ids', expanding=True))
+                parameters['to_source_ids'] = source_object_ids
             statement = text(f"""
                 UPDATE {table_path}
                    SET deleted = 1, to_process = 1
-                 WHERE from_object_type = 'Course'
-                   AND to_object_type = 'Course'
-                   AND (from_object_id IN :from_source_ids OR to_object_id IN :to_source_ids)
-            """).bindparams(
-                bindparam('from_source_ids', expanding=True),
-                bindparam('to_source_ids', expanding=True),
-            )
-            parameters = {
-                'from_source_ids' : source_object_ids,
-                'to_source_ids'   : source_object_ids,
-            }
+                 WHERE from_object_type = :from_object_type
+                   AND to_object_type = :to_object_type
+                   {source_filter}
+            """).bindparams(*expanding_binds)
         connection.execute(statement, parameters)
 
-    # Internal Method: Upsert one batch into the raw GBC matrix, retaining the
-    # distinct shared-concept support that motivated the final cosine threshold.
+    # Internal Method: Upsert one batch into the raw GBC matrix using each row's actual
+    # typed endpoints and retaining the shared-concept support behind the raw score.
     @staticmethod
     def _insert_gbc_batch(connection, table_path: str, batch: list[dict]) -> None:
         statement = text(f"""
             INSERT INTO {table_path}
                         (from_object_type, from_object_id, to_object_type, to_object_id,
                          score, n_concepts_in_common, to_process, deleted)
-                 VALUES ('Course', :from_object_id, 'Course', :to_object_id,
+                 VALUES (:from_object_type, :from_object_id, :to_object_type, :to_object_id,
                          :raw_score, :n_concepts_in_common, 1, 0)
                  ON DUPLICATE KEY UPDATE score = VALUES(score),
                                          n_concepts_in_common = VALUES(n_concepts_in_common),
@@ -161,15 +301,15 @@ class MySQLRustScoresMatrixRepository:
         """)
         connection.execute(statement, batch)
 
-    # Internal Method: Upsert the corresponding normalized AS batch and preserve
-    # its raw numerator for inspection without recalculating any similarities.
+    # Internal Method: Upsert normalized AS rows with the same typed endpoints and raw
+    # numerator as GBC, allowing comparison without recalculating native similarities.
     @staticmethod
     def _insert_as_batch(connection, table_path: str, batch: list[dict]) -> None:
         statement = text(f"""
             INSERT INTO {table_path}
                         (from_object_type, from_object_id, to_object_type, to_object_id,
                          score, raw_score, n_concepts_in_common, to_process, deleted)
-                 VALUES ('Course', :from_object_id, 'Course', :to_object_id,
+                 VALUES (:from_object_type, :from_object_id, :to_object_type, :to_object_id,
                          :score, :raw_score, :n_concepts_in_common, 1, 0)
                  ON DUPLICATE KEY UPDATE score = VALUES(score),
                                          raw_score = VALUES(raw_score),
@@ -179,45 +319,77 @@ class MySQLRustScoresMatrixRepository:
         """)
         connection.execute(statement, batch)
 
-    # Public Method: Publish both matrices atomically. Empty fresh output still
-    # tombstones affected old pairs; eval-only calls never open a write transaction.
+    # Public Method: Publish one independent source-batch transaction for both matrices.
+    # The default invalidates old scope for standalone callers; false only upserts fresh
+    # rows so earlier streamed batches remain active. Evaluation always remains write-free.
+    def publish_object_pairs(
+        self,
+        pairs: list[CoursePairScore],
+        type_pair: EdgeTypePair,
+        source_object_ids: tuple[str, ...] | None,
+        actions: ActionSet = ('commit',),
+        invalidate: bool = True,
+    ) -> int:
+        # Evaluation can inspect native scores elsewhere but must never invalidate or
+        # restore cache rows, even when the caller supplied a nonempty candidate list.
+        if 'commit' not in actions:
+            return 0
+        canonical = type_pair.canonical_order
+        canonical_pairs = self._canonical_pairs(pairs)
+
+        # Later empty source batches need no engine or transaction; the initial empty
+        # batch still proceeds because invalidation itself is required lifecycle work.
+        if not canonical_pairs and not invalidate:
+            return 0
+        engine_name, cache_schema = self.schema_resolver.for_graph_cache()
+        gbc_table, as_table = self._rust_table_names(canonical)
+        gbc_path = f"`{cache_schema}`.`{gbc_table}`"
+        as_path = f"`{cache_schema}`.`{as_table}`"
+
+        # Reuse immutable typed domain values for both matrix projections. Real endpoint
+        # types and numeric values travel as SQLAlchemy parameters, never SQL literals.
+        parameter_rows = [
+            {
+                'from_object_type'     : pair.from_object_type,
+                'from_object_id'       : pair.from_object_id,
+                'to_object_type'       : pair.to_object_type,
+                'to_object_id'         : pair.to_object_id,
+                'raw_score'            : pair.raw_score,
+                'score'                : pair.score,
+                'n_concepts_in_common' : pair.n_shared_concepts,
+            }
+            for pair in canonical_pairs
+        ]
+
+        # Invalidate both destinations only in the initial transaction. If a streamed
+        # run later crashes, unrefreshed old rows stay tombstoned and fresh committed
+        # batches remain visible; the partial run never claims a complete final matrix.
+        engine = self.db.get_engine(engine_name)
+        with engine.begin() as connection:
+            if invalidate:
+                self._tombstone_affected(connection, gbc_path, canonical, source_object_ids)
+                self._tombstone_affected(connection, as_path, canonical, source_object_ids)
+            for offset in range(0, len(parameter_rows), self.write_batch_size):
+                batch = parameter_rows[offset:offset + self.write_batch_size]
+                self._insert_gbc_batch(connection, gbc_path, batch)
+                self._insert_as_batch(connection, as_path, batch)
+        # Do not emit per-batch console logs here: the caller reports aggregate totals
+        # once at completion, while the native progress bar owns live scoring output.
+        return len(canonical_pairs)
+
+    # Public Method: Preserve Course-to-Course publication by wrapping generic typed
+    # routing, canonicalization, tombstoning, and transactional batch persistence.
     def publish_course_pairs(
         self,
         pairs: list[CoursePairScore],
         source_object_ids: tuple[str, ...] | None,
         actions: ActionSet = ('commit',),
+        invalidate: bool = True,
     ) -> int:
-        if 'commit' not in actions:
-            return 0
-        canonical_pairs = self._canonical_pairs(pairs)
-        engine_name, cache_schema = self.schema_resolver.for_graph_cache()
-        gbc_path = f"`{cache_schema}`.`{GBC_RUST_TABLE}`"
-        as_path = f"`{cache_schema}`.`{AS_RUST_TABLE}`"
-
-        # Reuse each immutable domain row for both matrix projections; execmany
-        # parameters prevent identifiers from becoming executable SQL content.
-        parameter_rows = [
-            {
-                'from_object_id'      : pair.from_object_id,
-                'to_object_id'        : pair.to_object_id,
-                'raw_score'           : pair.raw_score,
-                'score'               : pair.score,
-                'n_concepts_in_common': pair.n_shared_concepts,
-            }
-            for pair in canonical_pairs
-        ]
-        engine = self.db.get_engine(engine_name)
-        with engine.begin() as connection:
-
-            # Both tables receive the same invalidation scope before any fresh rows
-            # are restored, keeping their active pair sets equivalent on commit.
-            self._tombstone_affected(connection, gbc_path, source_object_ids)
-            self._tombstone_affected(connection, as_path, source_object_ids)
-            for offset in range(0, len(parameter_rows), self.write_batch_size):
-                batch = parameter_rows[offset:offset + self.write_batch_size]
-                self._insert_gbc_batch(connection, gbc_path, batch)
-                self._insert_as_batch(connection, as_path, batch)
-        sysmsg.info(
-            f"Persisted {len(canonical_pairs)} canonical pairs to {GBC_RUST_TABLE} and {AS_RUST_TABLE}."
+        return self.publish_object_pairs(
+            pairs,
+            EdgeTypePair(from_object_type='Course', to_object_type='Course'),
+            source_object_ids,
+            actions,
+            invalidate,
         )
-        return len(canonical_pairs)
