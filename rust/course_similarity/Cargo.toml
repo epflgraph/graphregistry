@@ -1,0 +1,21 @@
+[package]
+name = "course_similarity"
+version = "0.1.0"
+edition = "2021"
+description = "Exact sparse course similarity with a numeric-only Rust core"
+license = "MIT"
+
+[lib]
+name = "course_similarity_rust"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Extension-only linking is selected by the Python packaging build, while native
+# tests link libpython and enable runtime initialization for PyErr assertions.
+extension-module = ["pyo3/extension-module"]
+auto-initialize = ["pyo3/auto-initialize"]
+
+[dependencies]
+indicatif = "0.17"
+pyo3 = "0.23"
+rayon = "1.10"

@@ -6,7 +6,7 @@ import typer
 from tabulate import tabulate
 from graphregistry.common.auxfcn import print_colour
 from graphregistry.domain.models.pipeline.mdl_policies import ExpirationPolicy
-from graphregistry.domain.models.pipeline.mdl_scores import ScoreConsolidationParams
+from graphregistry.domain.models.pipeline.mdl_scores import PoweredCosineParams, ScoreConsolidationParams
 from graphregistry.domain.models.pipeline.mdl_stats import PropagationStats
 from graphregistry.entrypoints.cli.commands.cmd_data import _load_json_input
 from graphregistry.entrypoints.cli.common import DEFAULT_ENV, EnvOption, VerboseOption, parse_actions
@@ -20,6 +20,7 @@ from graphregistry.entrypoints.cli.dependencies import (
     build_processing_scope,
     build_searchindex_export_repository,
     build_registry_operations_from_cli,
+    build_rust_scoresmatrix_operations,
     build_scoresmatrix_repository,
     build_typeflags_repository,
 )
@@ -396,6 +397,50 @@ def cmd_devtools_cache_scores_matrix(
         params  = ScoreConsolidationParams(),
         actions = parse_actions(actions),
     )
+
+# Public Function: Recalculate Course-to-Course neighbours through the native
+# sparse scorer and publish only the two comparison matrices ending in _RUST.
+@app.command(name="cache-scores-matrix-rust")
+def cmd_devtools_cache_scores_matrix_rust(
+    ctx: typer.Context,
+    courses: Annotated[str, typer.Option("--courses", help="Comma-separated source Course IDs; empty means all.")] = "",
+    alpha: Annotated[float, typer.Option("--alpha", help="Positive exponent applied to every concept score.")] = 1.5,
+    idf: Annotated[bool, typer.Option("--idf/--no-idf", help="Weight concepts by inverse Course frequency (default: enabled).")] = True,
+    min_concept_score: Annotated[float, typer.Option("--min-concept-score", help="Minimum active object-concept score.")] = 0.1,
+    min_shared_concepts: Annotated[int, typer.Option("--min-shared-concepts", help="Required distinct common concepts.")] = 8,
+    min_similarity: Annotated[float, typer.Option("--min-similarity", help="Minimum normalized cosine score; 0 disables it.")] = 0.0,
+    top_n: Annotated[int, typer.Option("--top-n", help="Neighbours per source; 0 keeps all valid pairs.", min=0)] = 50,
+    env: Annotated[str, EnvOption()] = DEFAULT_ENV,
+    verbose: Annotated[bool, VerboseOption()] = False,
+    actions: Annotated[str, typer.Option("--actions", help="Comma-separated actions: print,eval,commit.")] = "print,eval,commit",
+) -> None:
+    """Calculate exact powered-cosine Course neighbours through the Rust engine."""
+    cli_ctx: CLIContext = ctx.obj
+    source_ids = tuple(course.strip() for course in courses.split(",") if course.strip()) if courses else None
+    operations = build_rust_scoresmatrix_operations(
+        db            = cli_ctx.db,
+        global_config = cli_ctx.global_config,
+        engine_name   = env,
+        verbose       = verbose,
+    )
+    stats = operations.update_course_course(
+        params = PoweredCosineParams(
+            use_idf             = idf,
+            alpha               = alpha,
+            min_concept_score   = min_concept_score,
+            min_shared_concepts = min_shared_concepts,
+            min_similarity      = min_similarity,
+            top_n               = None if top_n == 0 else top_n,
+        ),
+        source_object_ids = source_ids,
+        actions           = parse_actions(actions),
+    )
+
+    # Keep the CLI summary independent of adapter logging and truthful when an
+    # eval-only run produced candidates without persisting either matrix.
+    print(f"Rust associations loaded: {stats.input_associations}")
+    print(f"Rust ranked pairs: {stats.ranked_pairs}")
+    print(f"Rust persisted canonical pairs: {stats.persisted_pairs}")
 
 #================================================================#
 # Function Group: index-* commands                               #

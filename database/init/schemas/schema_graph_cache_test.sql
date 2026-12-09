@@ -594,6 +594,51 @@ CREATE TABLE IF NOT EXISTS Edges_N_Object_N_Object_T_ScoresMatrix_Education_GBC 
  PARTITION p_widget_concept VALUES IN (('Widget','Concept')) ENGINE = InnoDB,
  PARTITION p_default DEFAULT ENGINE = InnoDB);
 
+CREATE TABLE IF NOT EXISTS Edges_N_Object_N_Object_T_ScoresMatrix_Education_GBC_RUST (
+  from_object_type varchar(32) NOT NULL,
+  from_object_id varchar(255) NOT NULL,
+  to_object_type varchar(32) NOT NULL,
+  to_object_id varchar(255) NOT NULL,
+  score double NOT NULL,
+  n_concepts_in_common int(10) unsigned NOT NULL,
+  to_process tinyint(1) NOT NULL DEFAULT 0,
+  deleted tinyint(1) NOT NULL DEFAULT 0,
+  row_id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  PRIMARY KEY (row_id,from_object_type,to_object_type),
+  UNIQUE KEY unique_key (from_object_type,from_object_id,to_object_type,to_object_id),
+  KEY type_key (from_object_type,to_object_type),
+  KEY from_object_id (from_object_id),
+  KEY to_object_id (to_object_id),
+  KEY to_process (to_process),
+  KEY deleted (deleted)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+ PARTITION BY LIST  COLUMNS(from_object_type,to_object_type)
+(PARTITION p_course_course VALUES IN (('Course','Course')) ENGINE = InnoDB,
+ PARTITION p_default DEFAULT ENGINE = InnoDB);
+
+CREATE TABLE IF NOT EXISTS Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS_RUST (
+  from_object_type varchar(32) NOT NULL,
+  from_object_id varchar(255) NOT NULL,
+  to_object_type varchar(32) NOT NULL,
+  to_object_id varchar(255) NOT NULL,
+  score double NOT NULL,
+  raw_score double NOT NULL,
+  n_concepts_in_common int(10) unsigned NOT NULL,
+  to_process tinyint(1) NOT NULL DEFAULT 0,
+  deleted tinyint(1) NOT NULL DEFAULT 0,
+  row_id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  PRIMARY KEY (row_id,from_object_type,to_object_type),
+  UNIQUE KEY unique_key (from_object_type,from_object_id,to_object_type,to_object_id),
+  KEY type_key (from_object_type,to_object_type),
+  KEY from_object_id (from_object_id),
+  KEY to_object_id (to_object_id),
+  KEY to_process (to_process),
+  KEY deleted (deleted)
+) ENGINE=InnoDB AUTO_INCREMENT=1 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+ PARTITION BY LIST  COLUMNS(from_object_type,to_object_type)
+(PARTITION p_course_course VALUES IN (('Course','Course')) ENGINE = InnoDB,
+ PARTITION p_default DEFAULT ENGINE = InnoDB);
+
 CREATE TABLE IF NOT EXISTS Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS (
   from_object_type varchar(32) NOT NULL,
   from_object_id varchar(255) NOT NULL,

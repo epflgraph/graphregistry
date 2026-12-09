@@ -13,6 +13,7 @@ from graphregistry.adapters.gateways.genai.gtw_lectureenrich import GenAILecture
 from graphregistry.adapters.gateways.genai.gtw_conceptdet_cache import CachedConceptDetectionGateway
 from graphregistry.adapters.gateways.graphai.gtw_conceptdet import GraphAIConceptDetectionGateway
 from graphregistry.adapters.gateways.graphai.gtw_video import GraphAIVideoGateway
+from graphregistry.adapters.gateways.gtw_rustcoursesimilarity import RustCourseSimilarityGateway
 from graphregistry.adapters.persistence.mysql.repositories.resolvers import DefaultSchemaResolver
 from graphregistry.adapters.persistence.mysql.repositories.rpo_cacheprojection import MySQLCacheProjectionRepository
 from graphregistry.adapters.persistence.mysql.repositories.rpo_changetracking import MySQLChangeTrackingRepository
@@ -26,12 +27,14 @@ from graphregistry.adapters.persistence.mysql.repositories.rpo_lecturerepo impor
 from graphregistry.adapters.persistence.mysql.repositories.rpo_noderepo import MySQLNodeRepository
 from graphregistry.adapters.persistence.mysql.repositories.rpo_pageprofile import MySQLPageProfileRepository
 from graphregistry.adapters.persistence.mysql.repositories.rpo_scoresmatrix import MySQLScoresMatrixRepository
+from graphregistry.adapters.persistence.mysql.repositories.rpo_rustscoresmatrix import MySQLRustScoresMatrixRepository
 from graphregistry.adapters.persistence.mysql.repositories.rpo_searchindexexport import MySQLSearchIndexExportRepository
 from graphregistry.adapters.persistence.mysql.repositories.rpo_typeflags import MySQLTypeFlagsRepository
 from graphregistry.application.operations.ops_edge import EdgeOperations
 from graphregistry.application.operations.ops_lecture import LectureOperations
 from graphregistry.application.operations.ops_indexpatch import IndexPatchOperations
 from graphregistry.application.operations.ops_node import NodeOperations
+from graphregistry.application.operations.ops_rustscoresmatrix import RustScoresMatrixOperations
 from graphregistry.application.ports.gateways.prt_conceptdet import ConceptDetectionGateway
 from graphregistry.application.ports.repositories.prt_cacheprojection import CacheProjectionRepository
 from graphregistry.application.ports.repositories.prt_changetracking import ChangeTrackingRepository
@@ -104,6 +107,16 @@ def build_scoresmatrix_repository(*, db: DatabaseClient, global_config: GlobalCo
     """
     schema_resolver = build_schema_resolver(engine_name=engine_name, global_config=global_config)
     return MySQLScoresMatrixRepository(db=db, schema_resolver=schema_resolver, global_config=global_config, scores_config=scores_config, verbose=verbose)
+
+# Public Method: Build the isolated native Course-to-Course operation. This
+# composition root is referenced only by the opt-in Rust command, preserving every
+# legacy score-matrix caller and lazily importing the extension on actual scoring.
+def build_rust_scoresmatrix_operations(*, db: DatabaseClient, global_config: GlobalConfig, engine_name: str = "coresrv", verbose: bool = False) -> RustScoresMatrixOperations:
+    schema_resolver = build_schema_resolver(engine_name=engine_name, global_config=global_config)
+    return RustScoresMatrixOperations(
+        repository = MySQLRustScoresMatrixRepository(db=db, schema_resolver=schema_resolver, verbose=verbose),
+        scorer     = RustCourseSimilarityGateway(),
+    )
 
 # Public Method: Build the index patch operation wired to the CLI database
 # client, composing the page-profile, docs, and doc-link repositories.
