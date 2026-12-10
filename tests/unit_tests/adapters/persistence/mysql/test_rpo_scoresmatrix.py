@@ -263,7 +263,18 @@ def test_update_matrix_pair_derivation() -> None:
     db.results_by_query_id["fTaH8sTj"] = [("Course", "Person", 0.05, 900)]
     scope = ProcessingScope(node_scores_types=["Course", "Person", "Category"])
 
-    # Run the combined update over the three scores-active types.
+    # The shared selector exposes exactly the four eligible canonical pairs to both
+    # legacy and native workflows, including active Category-based ontology families.
+    assert [pair.as_tuple for pair in repo.select_matrix_pairs(scope)] == [
+        ('Category', 'Category'),
+        ('Category', 'Course'),
+        ('Category', 'Person'),
+        ('Course', 'Person'),
+    ]
+    assert db.read_calls == [] and db.write_calls == []
+
+    # Run the combined update over the same three scores-active types without
+    # changing the established devtools calculation and consolidation queries.
     repo.update_matrix(scope=scope, params=ScoreConsolidationParams(), actions=('commit',))
 
     # Active families: combinations of the three scores-active types,

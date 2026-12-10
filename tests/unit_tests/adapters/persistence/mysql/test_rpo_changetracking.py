@@ -313,6 +313,41 @@ def test_reset_flags_uses_scoped_conditions() -> None:
 # Function Group: Record read tests                              #
 #================================================================#
 
+# Public Function: Verify pending score sources include only active pending,
+# non-deleted rows and return deterministic unique IDs without mutating flags.
+def test_load_pending_score_sources_filters_and_sorts_snapshot() -> None:
+    repo, db = _make_repo()
+    db.results_by_query_id['pNdScSrc'] = [
+        ('Person', 'p2'),
+        ('Course', 'c2'),
+        ('Person', 'p1'),
+        ('Course', 'c2'),
+        ('Person', 'p1'),
+        ('Publication', 'inactive'),
+    ]
+    scope = ProcessingScope(node_scores_types=['Person', 'Course'])
+
+    # Read the single snapshot before checking its filters and immutable mapping.
+    pending = repo.load_pending_score_sources(scope)
+
+    # Mapping and tuples are deterministic regardless of fake row order or duplicates.
+    assert list(pending) == ['Course', 'Person']
+    assert pending == {'Course': ('c2',), 'Person': ('p1', 'p2')}
+    call = db.read_calls[0]
+    assert call['query_id'] == 'pNdScSrc'
+    assert 'SELECT DISTINCT object_type, object_id' in call['query']
+    assert 'to_process = 1' in call['query']
+    assert "object_type IN ('Person', 'Course') AND deleted = 0" in call['query']
+    assert 'ORDER BY object_type, object_id' in call['query']
+    assert 'Publication' not in call['query']
+    assert db.write_calls == []
+
+# Public Function: Verify an inactive scores scope performs no pending-source read.
+def test_load_pending_score_sources_empty_scope_skips_query() -> None:
+    repo, db = _make_repo()
+    assert repo.load_pending_score_sources(ProcessingScope()) == {}
+    assert db.read_calls == []
+
 # Public Function: Verify the record mapping of the three read methods.
 def test_get_records_map_rows_to_models() -> None:
     repo, db = _make_repo()
@@ -397,7 +432,6 @@ def test_update_current_checksums_query_sequence() -> None:
     page_profile_call = next(call for call in db.safe_inserts if call["query_id"] == "5nVWX6nk")
     assert "numeric_id_en" in str(page_profile_call)
 
-
 #================================================================#
 # Function Group: Status tests                                   #
 #================================================================#
@@ -409,8 +443,10 @@ def test_get_status_aggregates_tables() -> None:
     db.results_by_query_id['EqpDtL34'] = [("Course", "Person", 2)]
     db.results_by_query_id['ts8NQExF'] = [("Person", 4)]
 
+    # Aggregate the three prepared tracking-table result sets through the typed port.
     status = repo.get_status()
 
+    # Each result set retains its table-specific shape and deterministic ordering.
     assert status.node_fields_counts == [("Course", 3), ("Person", 5)]
     assert status.edge_fields_counts == [("Course", "Person", 2)]
     assert status.scores_counts == [("Person", 4)]

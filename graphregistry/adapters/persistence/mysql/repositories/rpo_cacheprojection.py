@@ -319,7 +319,7 @@ class MySQLCacheProjectionRepository(CacheProjectionRepository):
             table_name for table_name in self.db.get_tables_in_schema(
                 engine_name = engine_name,
                 schema_name = cache_schema,
-                use_regex   = [r'^Edges_N_Object_N_Object_T_ScoresMatrix_.*_AS$'],
+                use_regex   = [r'^Edges_N_Object_N_Object_T_ScoresMatrix_.*_AS(?:_RUST)?$'],
             )
             if not table_name.startswith('_')
         ])

@@ -6,6 +6,7 @@ the legacy query sequences, the chunk-filter derivation, the per-type batch
 fallback, and the scratch-table lifecycle without a database connection.
 """
 from __future__ import annotations
+import re
 from graphregistry.adapters.persistence.mysql.repositories.rpo_cacheprojection import MySQLCacheProjectionRepository
 from graphregistry.domain.models.pipeline.mdl_policies import ProcessingScope
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
@@ -127,7 +128,7 @@ def _make_repo() -> tuple[MySQLCacheProjectionRepository, FakeGraphDB]:
     }
 
     # Register the discovered scores tables of the cache schema.
-    db.tables_by_key[("graph_cache", (r'^Edges_N_Object_N_Object_T_ScoresMatrix_.*_AS$',))] = [
+    db.tables_by_key[("graph_cache", (r'^Edges_N_Object_N_Object_T_ScoresMatrix_.*_AS(?:_RUST)?$',))] = [
         "Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS",
     ]
     db.tables_by_key[("graph_cache", (r'^Edges_N_Object_N_.*_T_FinalScores$',))] = [
@@ -204,6 +205,29 @@ def test_propagate_scores_only_temp_table_and_batches() -> None:
     # The final scores fallback batches on the scores-active type.
     final_batch = next(c for c in db.write_calls if c["query_id"] == "q7n3P9xY-Person")
     assert "WHERE p.object_type = 'Person' AND" in final_batch["query"]
+
+# Public Function: Verify score propagation includes both native and legacy matrices.
+def test_propagate_scores_includes_rust_matrix() -> None:
+    repo, db = _make_repo()
+    matrix_pattern = r'^Edges_N_Object_N_Object_T_ScoresMatrix_.*_AS(?:_RUST)?$'
+    legacy_table = "Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS"
+    native_table = "Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS_RUST"
+    db.tables_by_key[("graph_cache", (matrix_pattern,))] = [legacy_table, native_table]
+
+    # Evaluate matrix propagation directly so final-scores handling cannot
+    # obscure either matrix family's evaluation output.
+    stats = repo._propagate_scores_matrices(scope=_make_scope(), actions=('eval',))
+
+    # Both table families produce evaluation output, and the native table is queried in full.
+    assert [stat.target for stat in stats] == [
+        f"graph_cache.{legacy_table}",
+        f"graph_cache.{native_table}",
+    ]
+    assert any(f"FROM graph_cache.{native_table} p" in call["query"] for call in db.read_calls)
+
+    # The optional suffix remains end-anchored, excluding stale RUST derivatives.
+    assert re.fullmatch(matrix_pattern, native_table)
+    assert re.fullmatch(matrix_pattern, f"{native_table}_OLD") is None
 
 # Public Function: Verify that eval mode counts without committing updates.
 def test_propagate_eval_mode_counts_and_skips_writes() -> None:

@@ -6,7 +6,7 @@ identical payloads to both implementations whenever the real module is present.
 """
 from __future__ import annotations
 from math import sqrt
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import pytest
 from graphregistry.adapters.gateways.gtw_rustobjectsimilarity import PythonReferenceNativeModule, RustCourseSimilarityGateway
 from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, PoweredCosineParams
@@ -298,6 +298,41 @@ def test_batch_empty_input_and_positive_size_contract() -> None:
     with pytest.raises(ValueError, match='greater than zero'):
         list(gateway.score_object_batches([], params, None, batch_size=0))
 
+# Public Function: Verify materializing and bounded native calls receive the selected
+# display policy, while an invalid value fails before the native loader can run.
+def test_progress_mode_is_forwarded_and_validated_before_native_loading() -> None:
+    module = MagicMock()
+    module.score_objects.return_value = []
+    module.ObjectScoreBatchIterator.return_value.__next__.side_effect = [None]
+    gateway = RustCourseSimilarityGateway(module_loader=lambda: module)
+
+    # Existing callers retain bar mode, and an explicit lines selection reaches the
+    # prepared iterator rather than being replaced with Python-side logging.
+    gateway.score_courses([], PoweredCosineParams(), source_object_ids=())
+    assert module.score_objects.call_args.kwargs['progress_mode'] == 'bar'
+    assert list(gateway.score_object_batches(
+        [],
+        PoweredCosineParams(),
+        source_object_ids = (),
+        batch_size        = 1,
+        progress_mode     = 'lines',
+    )) == []
+    constructor = module.ObjectScoreBatchIterator.call_args.kwargs
+    assert constructor['progress_mode'] == 'lines'
+
+    # Validation precedes even lazy loading in both public gateway entry points.
+    loader = MagicMock()
+    invalid_gateway = RustCourseSimilarityGateway(module_loader=loader)
+    with pytest.raises(ValueError, match='progress_mode'):
+        invalid_gateway.score_courses(
+            [], PoweredCosineParams(), source_object_ids=(), progress_mode='verbose',
+        )
+    with pytest.raises(ValueError, match='progress_mode'):
+        list(invalid_gateway.score_object_batches(
+            [], PoweredCosineParams(), source_object_ids=(), batch_size=1, progress_mode='verbose',
+        ))
+    loader.assert_not_called()
+
 # Public Function: Run optional native/reference parity using the same raw course
 # payload; only this compiled smoke test skips when the extension is unavailable.
 def test_optional_native_extension_matches_reference() -> None:
@@ -337,3 +372,36 @@ def test_optional_native_extension_matches_reference() -> None:
         batched_rows.extend(batch)
     expected_rust = native.score_objects(payload, ['CS-422'], 1.5, 1, 0.0, 10)
     assert batched_rows == expected_rust
+
+# Public Function: Verify the compiled lines path writes eleven plain deciles with
+# one global completed/total counter even when bounded batches finish immediately.
+def test_optional_native_lines_are_ordered_plain_nohup_output(capfd) -> None:
+    native = pytest.importorskip('course_similarity_rust')
+    payload = [(f'object-{index}', []) for index in range(10)]
+
+    # Zero-norm sources fast-forward through every decile without producing pairs;
+    # batches of four prove that output never restarts at a source-slice boundary.
+    batches = native.ObjectScoreBatchIterator(
+        payload,
+        batch_size    = 4,
+        progress_mode = 'lines',
+    )
+    while batches.__next__() is not None:
+        pass
+    captured = capfd.readouterr()
+    output_lines = captured.err.splitlines()
+
+    # There is one initial zero observation followed by ten cumulative milestones,
+    # with no Indicatif redraw/carriage-return or logging prefixes mixed into them.
+    assert captured.out == ''
+    assert len(output_lines) == 11
+    for percent, line in zip(range(0, 101, 10), output_lines):
+        assert f'Rust objects: {percent}% complete (' in line
+        assert '\r' not in line
+        assert '\x1b' not in line
+    assert '(0/10 objects, elapsed=' in output_lines[0]
+    assert '(10/10 objects, elapsed=' in output_lines[10]
+    assert 'mean remaining=' not in output_lines[0]
+    assert 'mean remaining=' not in output_lines[10]
+    assert batches.__next__() is None
+    assert capfd.readouterr().err == ''

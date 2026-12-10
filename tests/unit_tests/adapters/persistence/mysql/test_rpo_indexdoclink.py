@@ -136,8 +136,9 @@ class FakeScoresConfig:
     def __init__(self) -> None:
         self.settings = {
             'scored_edge_tuple_to_class_mapping' : {
-                ('Course', 'Person') : 'education',
-                ('Course', 'Course') : 'education',
+                ('Course', 'Person')      : 'education',
+                ('Course', 'Course')      : 'education',
+                ('Person', 'Publication') : 'research',
             },
         }
 
@@ -293,7 +294,7 @@ def test_horizontal_patch_sem_matrix() -> None:
     db.results_by_query_id["z0rFNfM5"] = [(3, 1)]
     db.results_by_query_id["oxyoF81R"] = [(2, 1)]
 
-    # Patch the Person-Course semantic pair from the education matrix.
+    # Patch the Person-Course semantic pair from the native education matrix.
     key = DocLinkTypeKey(doc_type="Person", link_type="Course", partition="SEM")
 
     # Rebuild the pair in eval and commit modes.
@@ -306,24 +307,58 @@ def test_horizontal_patch_sem_matrix() -> None:
     insert = db.write_calls[2]["query"]
     flipped = db.write_calls[3]["query"]
     assert "_tmp_hp_Person_Course" in create
-    assert "Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS" in create
+    assert "graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS_RUST" in create
     assert 'ON (s.from_object_type, s.to_object_type, s.to_object_id) = ("Person", "Course", i.doc_id)' in insert
     assert 'ON (s.to_object_type, s.from_object_type, s.from_object_id) = ("Person", "Course", i.doc_id)' in flipped
     assert "row_rank <= 32" in insert and "row_rank <= 32" in flipped
     assert stats.rows_flagged == 7
 
-# Public Function: Verify the SEM matrix patch drops the flipped self-loop.
+# Public Function: Verify the SEM matrix patch reads the native research source.
+def test_horizontal_patch_sem_research_matrix() -> None:
+    repo, db = _make_repo()
+    key = DocLinkTypeKey(doc_type="Person", link_type="Publication", partition="SEM")
+
+    # Rebuild an ordinary research pair in commit mode only.
+    repo.horizontal_patch(key=key, policy=_sem_policy(), actions=('commit',))
+
+    # The affected-document discovery reads the complete native research table name.
+    create = db.write_calls[0]["query"]
+    assert "graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Research_AS_RUST" in create
+
+# Public Function: Verify the Category-Category SEM patch uses the native matrix
+# and drops the flipped self-loop insert.
 def test_horizontal_patch_sem_selfloop() -> None:
     repo, db = _make_repo()
 
-    # Patch the Course-Course self-loop semantic pair.
-    key = DocLinkTypeKey(doc_type="Course", link_type="Course", partition="SEM")
+    # Patch the Category-Category self-loop semantic pair.
+    key = DocLinkTypeKey(doc_type="Category", link_type="Category", partition="SEM")
 
     # Rebuild the self-loop pair in commit mode only.
     repo.horizontal_patch(key=key, policy=_sem_policy(), actions=('commit',))
 
-    # Self-loop edges keep only the forward insert to protect the unique key.
+    # Self-loop edges keep only the forward insert to protect the unique key,
+    # and their specially selected native ontology matrix feeds discovery.
     assert db.write_query_ids() == ['TmpHpCreate', 'Del6hv6h', 'InsFwdKuT', 'TmpHpDrop']
+    assert "graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST" in db.write_calls[0]["query"]
+
+# Public Function: Verify other ontology matrix pairs retain their legacy source.
+def test_horizontal_patch_sem_legacy_ontology_matrix_sources() -> None:
+    cases = [
+        ("Concept", "Concept", "Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS"),
+        ("Category", "Concept", "Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS"),
+    ]
+
+    # Rebuild each legacy ontology pair independently so its complete source
+    # table name is checked without inheriting another pair's scratch queries.
+    for doc_type, link_type, expected_table in cases:
+        repo, db = _make_repo()
+        key = DocLinkTypeKey(doc_type=doc_type, link_type=link_type, partition="SEM")
+        repo.horizontal_patch(key=key, policy=_sem_policy(), actions=('commit',))
+
+        # The complete legacy table is selected without an _AS_RUST suffix.
+        create = db.write_calls[0]["query"]
+        assert f"graph_cache.{expected_table}" in create
+        assert f"graph_cache.{expected_table}_RUST" not in create
 
 # Public Function: Verify the eval mode manages the scratch table but writes
 # no patch rows.
@@ -351,7 +386,6 @@ def test_order_by_expression_applies_casts() -> None:
     # The configured rule is cast per its data type and precedes the defaults.
     assert order_by == "CAST(degree_score AS UNSIGNED) DESC, semantic_score DESC, link_id ASC"
 
-
 #================================================================#
 # Function Group: Elasticsearch cache patch tests                #
 #================================================================#
@@ -362,6 +396,7 @@ def test_vertical_patch_es_cache() -> None:
     db.results_by_query_id["XL1265bE"] = [(50, 12)]
     key = DocLinkTypeKey(doc_type="Person", link_type="Course", partition="SEM")
 
+    # Evaluate and commit the configured Course-field refresh.
     stats = repo.vertical_patch_es_cache(key=key, actions=('eval', 'commit'))
 
     # The eval counts the drifted presentation columns and the commit runs
@@ -388,6 +423,27 @@ def test_vertical_patch_es_cache_no_fields_skips() -> None:
     assert stats.rows_flagged == 0
     assert db.read_calls == [] and db.write_calls == []
 
+# Public Function: Verify SEM affected-document discovery reads the native matrix.
+def test_horizontal_patch_es_cache_sem_uses_native_matrix() -> None:
+    repo, db = _make_repo()
+    db.results_by_query_id["FJ9HVCLW"] = [(1, 0)]
+    db.missing_tables.update([
+        "graphsearch_test.Index_D_Person_L_Publication_T_ORG",
+        "graphsearch_test.Index_D_Person_L_Publication_T_MIX",
+    ])
+    key = DocLinkTypeKey(doc_type="Person", link_type="Publication", partition="SEM")
+
+    # Patch the plain SEM source in commit mode so only the research matrix
+    # supplies affected documents to evaluation and insertion.
+    stats = repo.horizontal_patch_es_cache(key=key, policy=_sem_policy(), actions=('commit',))
+
+    # Both affected-document discovery and insertion use the full native table name.
+    native_table = "graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Research_AS_RUST"
+    assert db.write_query_ids() == ['zwRx2b8a']
+    assert native_table in db.read_calls[0]["query"]
+    assert native_table in db.write_calls[0]["query"]
+    assert stats.rows_flagged == 1
+
 # Public Function: Verify the es_cache horizontal patch uses the mixed view.
 def test_horizontal_patch_es_cache_mixed_view() -> None:
     repo, db = _make_repo()
@@ -400,6 +456,7 @@ def test_horizontal_patch_es_cache_mixed_view() -> None:
     db.missing_tables.add("graphsearch_test.Index_D_Person_L_Course_T_MIX")
     key = DocLinkTypeKey(doc_type="Person", link_type="Course", partition="SEM")
 
+    # Build the mixed view, evaluate its links, and commit the cache mirror.
     stats = repo.horizontal_patch_es_cache(key=key, policy=_sem_policy(), actions=('eval', 'commit'))
 
     # The mixed view is created and used as the source with the adjusted
@@ -409,6 +466,9 @@ def test_horizontal_patch_es_cache_mixed_view() -> None:
     assert "CREATE OR REPLACE VIEW graphsearch_test.Index_D_Person_L_Course_T_MIX" in create_view
     assert "(s.row_rank + COALESCE(o.max_row_rank, 0)) AS adjusted_row_rank" in create_view
     commit = db.write_calls[1]["query"]
+    native_table = "graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS_RUST"
+    assert native_table in db.read_calls[0]["query"]
+    assert native_table in commit
     assert "Index_D_Person_L_Course_T_MIX dl" in commit
     assert "dl.adjusted_row_rank AS link_rank" in commit
     assert "FORCE INDEX" not in db.read_calls[0]["query"]
@@ -426,6 +486,7 @@ def test_horizontal_patch_es_cache_drops_stale_view() -> None:
     ])
     key = DocLinkTypeKey(doc_type="Person", link_type="Course", partition="SEM")
 
+    # Run the cache patch against the unconfigured pair with no ORG or SEM fallback.
     stats = repo.horizontal_patch_es_cache(key=key, policy=_sem_policy(), actions=('commit',))
 
     # The stale view is dropped and no patch runs.
@@ -442,6 +503,7 @@ def test_horizontal_patch_es_cache_org_source() -> None:
     ])
     key = DocLinkTypeKey(doc_type="Person", link_type="Course", partition="ORG")
 
+    # Commit from the only remaining source, the organisational projection.
     stats = repo.horizontal_patch_es_cache(key=key, policy=LinkSelectionPolicy.default_for_partition("ORG"), actions=('commit',))
 
     # The organisational source reads the parent-child edges and applies
@@ -454,7 +516,6 @@ def test_horizontal_patch_es_cache_org_source() -> None:
     assert "FORCE INDEX (idx_doc_rank_link)" in db.read_calls[0]["query"]
     assert stats.rows_flagged == 6
 
-
 # Public Function: Verify the SEM matrix insert stays valid without fields.
 def test_horizontal_patch_sem_matrix_without_fields(tmp_placeholder=None) -> None:
     repo, db = _make_repo()
@@ -465,6 +526,7 @@ def test_horizontal_patch_sem_matrix_without_fields(tmp_placeholder=None) -> Non
     # is empty; the insert must not contain a dangling comma.
     repo.horizontal_patch(key=key, policy=_sem_policy(), actions=('commit',))
 
+    # Inspect the forward insert for valid score and link-id column syntax.
     insert = db.write_calls[db.write_query_ids().index('InsFwdKuT')]["query"]
     assert "s.score AS semantic_score" in insert
 

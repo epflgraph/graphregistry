@@ -3,14 +3,16 @@ from __future__ import annotations
 from datetime import date
 from typing import Annotated
 import typer
-from graphregistry.domain.models.pipeline.mdl_scores import ScoreConsolidationParams
+from graphregistry.domain.models.pipeline.mdl_scores import PoweredCosineParams, ScoreConsolidationParams
 from graphregistry.entrypoints.cli.common import DEFAULT_ENV, EnvOption, VerboseOption, parse_actions
 from graphregistry.entrypoints.cli.context import CLIContext
 from graphregistry.entrypoints.cli.dependencies import (
+    build_change_tracking_repository,
     build_formula_repository,
     build_index_integrity_repository,
     build_index_patch_operations,
     build_processing_scope,
+    build_rust_scoresmatrix_operations,
     build_scoresmatrix_repository,
     build_searchindex_export_repository,
     build_typeflags_repository,
@@ -38,20 +40,72 @@ def cmd_kgraph_compute(
     formula_repo.apply_traversals(actions=("commit",))
     formula_repo.apply_scoring_formulas(actions=("commit",))
 
-    # Update the scores matrix through the typed repository; the cache
-    # formulas above remain on the legacy cache manager until the formulas
-    # family is migrated.
-    scores_repo = build_scoresmatrix_repository(db=cli_ctx.db, global_config=cli_ctx.global_config, scores_config=cli_ctx.scores_config, verbose=verbose)
+    # Only after all formulas finish, load active typeflags and take one pending
+    # source snapshot. Expiry flags stay set throughout this command; rollover owns
+    # their later closure and no end-of-compute reset is performed here.
     scope = build_processing_scope(
         db            = cli_ctx.db,
         global_config = cli_ctx.global_config,
         index_config  = cli_ctx.index_config,
     )
-    scores_repo.update_matrix(
-        scope   = scope,
-        params  = ScoreConsolidationParams(),
-        actions = ("commit",),
+    change_repo = build_change_tracking_repository(
+        db            = cli_ctx.db,
+        global_config = cli_ctx.global_config,
+        verbose       = verbose,
     )
+    pending_sources = change_repo.load_pending_score_sources(scope)
+    scores_repo = build_scoresmatrix_repository(db=cli_ctx.db, global_config=cli_ctx.global_config, scores_config=cli_ctx.scores_config, verbose=verbose)
+    selected_pairs = scores_repo.select_matrix_pairs(scope)
+    consolidation_params = ScoreConsolidationParams()
+    native_params = PoweredCosineParams(
+        use_idf             = True,
+        alpha               = 1.5,
+        min_concept_score   = consolidation_params.score_threshold,
+        min_shared_concepts = 8,
+        min_similarity      = 0.0,
+        top_n               = 50,
+    )
+
+    # Ordinary configured pairs and Category,Category use the validated native IDF
+    # family. Every other selected ontology pair retains its existing consolidation
+    # branch, including object-to-ontology copies and Concept,Concept relationships.
+    # Empty pending pairs skip native construction entirely, avoiding corpus reads,
+    # native imports/scoring, and invalidating transactions instead of doing full runs.
+    native_operations = None
+    for type_pair in selected_pairs:
+        canonical = type_pair.canonical_order
+        native_family = canonical.as_tuple == ('Category', 'Category') or not canonical.is_ontology_tuple
+        if not native_family:
+            scores_repo.consolidate_matrix(
+                type_pair       = canonical,
+                params          = consolidation_params,
+                update_averages = True,
+                actions         = ('commit',),
+            )
+            continue
+
+        # Give each pair only its own typed endpoint IDs so unrelated pending types
+        # cannot trigger or broaden this calculation. None remains a legacy full-run
+        # marker in devtools, but is never substituted for an empty production snapshot.
+        pair_pending = {
+            object_type: pending_sources.get(object_type, ())
+            for object_type in dict.fromkeys(canonical.as_tuple)
+        }
+        if not any(pair_pending.values()):
+            continue
+        if native_operations is None:
+            native_operations = build_rust_scoresmatrix_operations(
+                db            = cli_ctx.db,
+                global_config = cli_ctx.global_config,
+                scores_config = cli_ctx.scores_config,
+                verbose       = verbose,
+            )
+        native_operations.update_object_pair(
+            type_pair               = canonical,
+            params                  = native_params,
+            actions                 = ('commit',),
+            pending_sources_by_type = pair_pending,
+        )
 
 # Public Method: (Re)build and patch database for Graph Search.
 @app.command(name="patch")

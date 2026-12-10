@@ -2,6 +2,8 @@
 """Verify the opt-in Rust CLI parses metric scope and leaves legacy wiring alone."""
 from __future__ import annotations
 from unittest.mock import MagicMock, patch
+import typer
+from typer.testing import CliRunner
 from graphregistry.domain.models.pipeline.mdl_scores import RustScoresMatrixStats
 from graphregistry.entrypoints.cli.commands.cmd_devtools import cmd_devtools_cache_scores_matrix_rust
 
@@ -27,6 +29,7 @@ def test_rust_command_dispatches_focused_powered_cosine(mock_builder) -> None:
         min_similarity      = 0.2,
         top_n               = 25,
         source_batch_size   = 17,
+        progress_mode       = 'lines',
         env                 = 'coresrv',
         verbose             = False,
         actions             = 'eval',
@@ -36,6 +39,7 @@ def test_rust_command_dispatches_focused_powered_cosine(mock_builder) -> None:
     mock_builder.assert_called_once()
     assert mock_builder.call_args.kwargs['engine_name'] == 'coresrv'
     assert mock_builder.call_args.kwargs['source_batch_size'] == 17
+    assert mock_builder.call_args.kwargs['progress_mode'] == 'lines'
     call = operations.update_object_pair.call_args.kwargs
     assert call['source_object_ids'] == ('MICRO-110', 'CS-422')
     assert call['actions'] == ('eval',)
@@ -70,6 +74,7 @@ def test_rust_command_maps_full_and_unbounded_options(mock_builder) -> None:
     assert call['params'].min_similarity == 0.0
     assert call['actions'] == ('print',)
     assert mock_builder.call_args.kwargs['source_batch_size'] == 128
+    assert mock_builder.call_args.kwargs['progress_mode'] == 'bar'
 
 # Public Function: Verify users can still request the unweighted cosine baseline
 # without editing metric policy or invoking the legacy matrix implementation.
@@ -109,3 +114,19 @@ def test_rust_command_supports_other_type_pairs(mock_builder) -> None:
     call = operations.update_object_pair.call_args.kwargs
     assert call['type_pair'].as_tuple == ('Person', 'Publication')
     assert call['source_object_ids'] == ('person-1',)
+
+# Public Function: Verify Typer rejects anything except the exact bar/lines options
+# before dependency construction could create runtime clients or start native work.
+@patch('graphregistry.entrypoints.cli.commands.cmd_devtools.build_rust_scoresmatrix_operations')
+def test_rust_command_rejects_invalid_progress_mode(mock_builder) -> None:
+    app = typer.Typer()
+    app.command(name='cache-scores-matrix-rust')(cmd_devtools_cache_scores_matrix_rust)
+
+    # Standalone parsing avoids the root callback's database-backed context entirely.
+    result = CliRunner().invoke(
+        app, ['cache-scores-matrix-rust', '--progress-mode', 'verbose'],
+    )
+    assert result.exit_code == 2
+    assert 'bar' in result.output
+    assert 'lines' in result.output
+    mock_builder.assert_not_called()

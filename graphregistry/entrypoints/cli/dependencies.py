@@ -111,12 +111,13 @@ def build_scoresmatrix_repository(*, db: DatabaseClient, global_config: GlobalCo
 # Public Method: Build the isolated native object-type-pair operation with the
 # configured matrix-domain mapping. The opt-in Rust command preserves every
 # legacy score-matrix caller and lazily importing the extension on actual scoring.
-def build_rust_scoresmatrix_operations(*, db: DatabaseClient, global_config: GlobalConfig, scores_config: ScoresConfig, engine_name: str = "coresrv", verbose: bool = False, source_batch_size: int = 128) -> RustScoresMatrixOperations:
+def build_rust_scoresmatrix_operations(*, db: DatabaseClient, global_config: GlobalConfig, scores_config: ScoresConfig, engine_name: str = "coresrv", verbose: bool = False, source_batch_size: int = 128, progress_mode: str = "bar") -> RustScoresMatrixOperations:
     schema_resolver = build_schema_resolver(engine_name=engine_name, global_config=global_config)
     return RustScoresMatrixOperations(
         repository        = MySQLRustScoresMatrixRepository(db=db, schema_resolver=schema_resolver, scores_config=scores_config, verbose=verbose),
         scorer            = RustCourseSimilarityGateway(),
         source_batch_size = source_batch_size,
+        progress_mode     = progress_mode,
     )
 
 # Public Method: Build the index patch operation wired to the CLI database

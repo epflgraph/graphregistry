@@ -326,30 +326,43 @@ class MySQLScoresMatrixRepository(ScoresMatrixRepository):
     # Method Group: Combined update                                  #
     #================================================================#
 
+    # Public Method: Select the same canonical families as the legacy combined
+    # update so native production can share eligibility without reusing its SQL
+    # calculation. No database reads or writes occur during this selection.
+    def select_matrix_pairs(self, scope: ProcessingScope) -> list[EdgeTypePair]:
+        # Active families contain every combination of the scores-active node types.
+        active_pairs = {pair.canonical_order.as_tuple for pair in scope.scores_matrix_pairs()}
+
+        # Configured education and research families are canonicalized before the
+        # scope intersection, matching the legacy update's configuration handling.
+        config_pairs = set()
+        for edge_class in ('education', 'research'):
+            for pair in self.scores_config.settings['scored_edge_tuples'][edge_class]:
+                config_pairs.add(EdgeTypePair.from_tuple(tuple(pair)).canonical_order.as_tuple)
+
+        # Category and Concept activate their ontology families only when those
+        # families also belong to the scores-active pair combinations.
+        ontology_pairs = {
+            pair for pair in active_pairs
+            if pair[0] in ('Category', 'Concept') or pair[1] in ('Category', 'Concept')
+        }
+
+        # Return deterministic typed canonical pairs for either orchestration path.
+        return [
+            EdgeTypePair(from_object_type=pair[0], to_object_type=pair[1])
+            for pair in sorted((config_pairs | ontology_pairs) & active_pairs)
+        ]
+
     # Public Method: Compose calculation and consolidation over the edge
     # families selected by the processing scope and the scores configuration,
     # mirroring the legacy update_scores_matrix command.
     def update_matrix(self, scope: ProcessingScope, params: ScoreConsolidationParams, actions: ActionSet = ('commit',)) -> None:
         sysmsg.info("🧮 📝 Calculate and consolidate scores matrices.")
 
-        # Active families: every combination of the scores-active node types.
-        active_pairs = {pair.canonical_order.as_tuple for pair in scope.scores_matrix_pairs()}
-
-        # Configured families from the scores configuration, canonicalised.
-        config_pairs = set()
-        for edge_class in ('education', 'research'):
-            for pair in self.scores_config.settings['scored_edge_tuples'][edge_class]:
-                config_pairs.add(EdgeTypePair.from_tuple(tuple(pair)).canonical_order.as_tuple)
-
-        # Ontology families among the active pairs; the legacy command checks
-        # Category and Concept only.
-        ontology_pairs = {
-            pair for pair in active_pairs
-            if pair[0] in ('Category', 'Concept') or pair[1] in ('Category', 'Concept')
-        }
-
-        # Keep only the families active in the typeflags.
-        edge_pairs = sorted((config_pairs | ontology_pairs) & active_pairs)
+        # Reuse the shared selector, then retain the legacy calculation and
+        # consolidation query sequence unchanged for explicit devtools callers.
+        selected_pairs = self.select_matrix_pairs(scope)
+        edge_pairs = [pair.as_tuple for pair in selected_pairs]
         if len(edge_pairs) == 0:
             sysmsg.warning("No object-to-object edge types to process for scores matrix calculation. Check TypeFlags configuration.")
             sysmsg.info("🧮 Nothing to do.")

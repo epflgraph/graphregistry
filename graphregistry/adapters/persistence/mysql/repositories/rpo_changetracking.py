@@ -1269,6 +1269,42 @@ class MySQLChangeTrackingRepository(ChangeTrackingRepository):
             deleted = bool(row[5]),
         )
 
+    # Public Method: Read one immutable pending-source snapshot for scores-active
+    # types. Only non-deleted ScoresExpired rows marked to_process participate;
+    # this method never clears flags, leaving closure to the rollover workflow.
+    def load_pending_score_sources(self, scope: ProcessingScope) -> dict[str, tuple[str, ...]]:
+        # An inactive scores scope has no potential native work and requires no read.
+        if not scope.node_scores_types:
+            return {}
+        engine_name, schema_name = self.schema_resolver.for_airflow()
+
+        # Filter pending active rows in SQL and request a stable order before mapping.
+        # DISTINCT plus the Python set below also keeps duplicate storage rows from
+        # duplicating native source selections and invalidation bind lists.
+        query = f"""
+            SELECT DISTINCT object_type, object_id
+              FROM {schema_name}.{self._SCORES_TABLE}
+             WHERE to_process = 1
+               AND {self._node_scores_condition(scope)}
+             ORDER BY object_type, object_id
+        """
+        rows = self.db.execute_query(
+            engine_name = engine_name,
+            query       = query,
+            query_id    = 'pNdScSrc',
+        )
+
+        # Group by actual stored type, then expose sorted types and unique sorted IDs
+        # so callers receive deterministic tuples regardless of adapter row ordering.
+        ids_by_type: dict[str, set[str]] = {}
+        for object_type, object_id in rows:
+            if object_type in scope.node_scores_types:
+                ids_by_type.setdefault(object_type, set()).add(object_id)
+        return {
+            object_type: tuple(sorted(ids_by_type[object_type]))
+            for object_type in sorted(ids_by_type)
+        }
+
     #================================================================#
     # Method Group: Row mapping helpers                              #
     #================================================================#

@@ -28,6 +28,7 @@ class CourseSimilarityScorer(Protocol):
         *,
         source_object_type: str = 'Course',
         target_object_type: str = 'Course',
+        progress_mode: str = 'bar',
     ) -> list[CoursePairScore]:
         ...
 
@@ -43,5 +44,6 @@ class CourseSimilarityScorer(Protocol):
         *,
         source_object_type: str = 'Course',
         target_object_type: str = 'Course',
+        progress_mode: str = 'bar',
     ) -> Iterator[list[CoursePairScore]]:
         ...

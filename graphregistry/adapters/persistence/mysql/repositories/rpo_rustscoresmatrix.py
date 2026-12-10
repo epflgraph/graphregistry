@@ -4,7 +4,7 @@
 # pair; each publication call independently transactions its source batch into
 # scoped _RUST tables, with invalidation enabled only for the initial batch.
 from __future__ import annotations
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from time import perf_counter
 from graphdb.adapters.rendering.rdr_sqlquery import print_sql
 from loguru import logger as sysmsg
@@ -146,8 +146,19 @@ class MySQLRustScoresMatrixRepository:
             return
         engine_name, registry_schema = self.schema_resolver.for_object_type(source_object_type)
 
-        # Keep the type and all identifiers in named parameters while retaining the
-        # authoritative active-node lookup used by the original Course implementation.
+        # Resolve the actual catalog table as well as its schema. Ontology nodes do not
+        # live in Nodes_N_Object; supported native Category validation therefore reads
+        # Nodes_N_Category while ordinary and Course-compatible behavior stays unchanged.
+        catalog_tables = {
+            'Category'    : 'Nodes_N_Category',
+            'Concept'     : 'Nodes_N_Concept',
+            'Curated area': 'Nodes_N_CuratedArea',
+        }
+        catalog_table = catalog_tables.get(source_object_type, 'Nodes_N_Object')
+        deleted_filter = '' if source_object_type == 'Curated area' else 'AND record_deleted = 0'
+
+        # Keep the type and all identifiers in named parameters while retaining active
+        # catalog semantics wherever that catalog tracks record deletion.
         placeholders = ', '.join(f":source_{index}" for index in range(len(source_object_ids)))
         parameters = {
             f"source_{index}": source_id
@@ -156,10 +167,10 @@ class MySQLRustScoresMatrixRepository:
         parameters['source_object_type'] = source_object_type
         query = f"""
                     SELECT object_id
-                      FROM {registry_schema}.Nodes_N_Object
+                      FROM {registry_schema}.{catalog_table}
                      WHERE object_type = :source_object_type
                        AND object_id IN ({placeholders})
-                       AND record_deleted = 0
+                       {deleted_filter}
             """
         if 'print' in actions:
             print_sql(query, title='rUsTCatV')
@@ -181,24 +192,32 @@ class MySQLRustScoresMatrixRepository:
     def validate_course_sources(self, source_object_ids: tuple[str, ...], actions: ActionSet = ('commit',)) -> None:
         return self.validate_object_sources('Course', source_object_ids, actions)
 
-    # Internal Method: Collapse opposite orientations only when their typed endpoints
-    # are identical after same-type ID ordering. Cross-type rows retain canonical
-    # orientation, and duplicates are removed solely by exact typed four-column keys.
+    # Internal Method: Canonicalize every result by lexical endpoint types, then by
+    # lexical IDs for same-type families. Reverse rows carry both endpoint-dependent
+    # norms and optional weight sums with their swapped IDs; exact typed four-column
+    # duplicates collapse without merging equal raw IDs from different types.
     @staticmethod
     def _canonical_pairs(pairs: Sequence[CoursePairScore]) -> list[CoursePairScore]:
         canonical: dict[tuple[str, str, str, str], CoursePairScore] = {}
         for pair in pairs:
-            # Same-type undirected rows use lexical object IDs and must reverse every
-            # endpoint-dependent norm and weight sum when that ordering swaps endpoints.
+            # Type ordering canonicalizes cross-type results from either native
+            # direction, while ID ordering additionally handles undirected self-pairs.
+            reverse_types = pair.from_object_type > pair.to_object_type
+            reverse_ids = (
+                pair.from_object_type == pair.to_object_type
+                and pair.from_object_id > pair.to_object_id
+            )
             normalized = pair
-            if pair.from_object_type == pair.to_object_type and pair.from_object_id > pair.to_object_id:
+            if reverse_types or reverse_ids:
                 normalized = pair.model_copy(update={
-                    'from_object_id'  : pair.to_object_id,
-                    'to_object_id'    : pair.from_object_id,
-                    'from_norm'       : pair.to_norm,
-                    'to_norm'         : pair.from_norm,
-                    'from_weight_sum' : pair.to_weight_sum,
-                    'to_weight_sum'   : pair.from_weight_sum,
+                    'from_object_type' : pair.to_object_type,
+                    'from_object_id'   : pair.to_object_id,
+                    'to_object_type'   : pair.from_object_type,
+                    'to_object_id'     : pair.from_object_id,
+                    'from_norm'        : pair.to_norm,
+                    'to_norm'          : pair.from_norm,
+                    'from_weight_sum'  : pair.to_weight_sum,
+                    'to_weight_sum'    : pair.from_weight_sum,
                 })
 
             # The typed key prevents equal IDs from different populations from being
@@ -239,15 +258,17 @@ class MySQLRustScoresMatrixRepository:
             f"Edges_N_Object_N_Object_T_ScoresMatrix_{domain.title()}_AS_RUST",
         )
 
-    # Internal Method: Tombstone only the requested canonical type pair. Full refreshes
-    # affect all its rows; focused same-type refreshes match either endpoint, whereas
-    # canonical cross-type refreshes restrict only their from-type source endpoint.
+    # Internal Method: Tombstone exactly the affected old rows of one canonical pair.
+    # Typed pending maps cover both canonical endpoints in one pass and combine their
+    # IDs for same-type undirected rows. Legacy full and source-focused behavior remains
+    # unchanged when no pending map is supplied, including source-only cross-type scope.
     @staticmethod
     def _tombstone_affected(
         connection,
         table_path: str,
         type_pair: EdgeTypePair,
         source_object_ids: tuple[str, ...] | None,
+        pending_sources_by_type: Mapping[str, tuple[str, ...]] | None = None,
     ) -> None:
         canonical = type_pair.canonical_order
         parameters = {
@@ -261,9 +282,39 @@ class MySQLRustScoresMatrixRepository:
                AND to_object_type = :to_object_type
         """)
 
-        # Add expanding source binds only for focused refreshes. The same-type OR
-        # condition preserves undirected lifecycle behavior without broadening other
-        # pairs; cross-type IDs apply exclusively to the canonical source endpoint.
+        # Pending production runs match each typed ID only at its corresponding
+        # canonical endpoint. The OR is the union of affected pairs, not two separate
+        # invalidations; empty branches contribute no expanding bind or broad fallback.
+        if pending_sources_by_type is not None:
+            from_ids = tuple(pending_sources_by_type.get(canonical.from_object_type, ()))
+            to_ids = tuple(pending_sources_by_type.get(canonical.to_object_type, ()))
+            if canonical.from_object_type == canonical.to_object_type:
+                from_ids = tuple(sorted(set(from_ids).union(to_ids)))
+                to_ids = from_ids
+            filters = []
+            expanding_binds = []
+            if from_ids:
+                filters.append('from_object_id IN :from_source_ids')
+                parameters['from_source_ids'] = from_ids
+                expanding_binds.append(bindparam('from_source_ids', expanding=True))
+            if to_ids:
+                filters.append('to_object_id IN :to_source_ids')
+                parameters['to_source_ids'] = to_ids
+                expanding_binds.append(bindparam('to_source_ids', expanding=True))
+            if not filters:
+                return
+            statement = text(f"""
+                UPDATE {table_path}
+                   SET deleted = 1, to_process = 1
+                 WHERE from_object_type = :from_object_type
+                   AND to_object_type = :to_object_type
+                   AND ({' OR '.join(filters)})
+            """).bindparams(*expanding_binds)
+            connection.execute(statement, parameters)
+            return
+
+        # Add expanding source binds only for legacy focused refreshes. Same-type IDs
+        # affect either endpoint; cross-type IDs apply only to the canonical source.
         if source_object_ids is not None:
             source_filter = "AND from_object_id IN :from_source_ids"
             expanding_binds = [bindparam('from_source_ids', expanding=True)]
@@ -321,7 +372,8 @@ class MySQLRustScoresMatrixRepository:
 
     # Public Method: Publish one independent source-batch transaction for both matrices.
     # The default invalidates old scope for standalone callers; false only upserts fresh
-    # rows so earlier streamed batches remain active. Evaluation always remains write-free.
+    # rows. Pending maps add typed two-endpoint lifecycle scope. Empty pending maps and
+    # evaluation modes remain write-free, including when candidate rows are supplied.
     def publish_object_pairs(
         self,
         pairs: list[CoursePairScore],
@@ -329,12 +381,23 @@ class MySQLRustScoresMatrixRepository:
         source_object_ids: tuple[str, ...] | None,
         actions: ActionSet = ('commit',),
         invalidate: bool = True,
+        pending_sources_by_type: Mapping[str, tuple[str, ...]] | None = None,
     ) -> int:
         # Evaluation can inspect native scores elsewhere but must never invalidate or
         # restore cache rows, even when the caller supplied a nonempty candidate list.
         if 'commit' not in actions:
             return 0
         canonical = type_pair.canonical_order
+
+        # A typed empty snapshot is not a full refresh and must neither publish supplied
+        # candidates nor open an invalidating transaction. Ignore unrelated map entries.
+        if pending_sources_by_type is not None:
+            has_pending_sources = any(
+                pending_sources_by_type.get(object_type, ())
+                for object_type in set(canonical.as_tuple)
+            )
+            if not has_pending_sources:
+                return 0
         canonical_pairs = self._canonical_pairs(pairs)
 
         # Later empty source batches need no engine or transaction; the initial empty
@@ -367,8 +430,20 @@ class MySQLRustScoresMatrixRepository:
         engine = self.db.get_engine(engine_name)
         with engine.begin() as connection:
             if invalidate:
-                self._tombstone_affected(connection, gbc_path, canonical, source_object_ids)
-                self._tombstone_affected(connection, as_path, canonical, source_object_ids)
+                self._tombstone_affected(
+                    connection,
+                    gbc_path,
+                    canonical,
+                    source_object_ids,
+                    pending_sources_by_type,
+                )
+                self._tombstone_affected(
+                    connection,
+                    as_path,
+                    canonical,
+                    source_object_ids,
+                    pending_sources_by_type,
+                )
             for offset in range(0, len(parameter_rows), self.write_batch_size):
                 batch = parameter_rows[offset:offset + self.write_batch_size]
                 self._insert_gbc_batch(connection, gbc_path, batch)

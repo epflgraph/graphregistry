@@ -4,6 +4,7 @@
 # canonical type pair and publish raw and normalized results without invoking
 # legacy consolidation; Course-only helpers retain the established calling API.
 from __future__ import annotations
+from collections.abc import Mapping
 from typing import Protocol
 from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, CoursePairScore
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
@@ -51,6 +52,8 @@ class RustScoresMatrixRepository(Protocol):
     # Public Method: Canonically publish both GBC and AS representations for one
     # type pair. The initial invalidating call tombstones the affected old scope;
     # later noninvalidating batches only upsert fresh rows in their own transaction.
+    # An optional typed pending map supersedes legacy source-only invalidation and
+    # covers canonical and opposite endpoint IDs together without changing defaults.
     def publish_object_pairs(
         self,
         pairs: list[CoursePairScore],
@@ -58,6 +61,7 @@ class RustScoresMatrixRepository(Protocol):
         source_object_ids: tuple[str, ...] | None,
         actions: ActionSet = ('commit',),
         invalidate: bool = True,
+        pending_sources_by_type: Mapping[str, tuple[str, ...]] | None = None,
     ) -> int:
         ...
 

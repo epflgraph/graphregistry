@@ -81,6 +81,12 @@ class ChangeTrackingRepository(Protocol):
     def get_score_expiry_record(self, key: NodeKey) -> ObjectScoreExpiryRecord | None:
         ...
 
+    # Public Method: Snapshot active, non-deleted source IDs currently flagged
+    # for score processing. IDs are unique and sorted within each object type;
+    # inactive types and types without pending rows need not appear in the result.
+    def load_pending_score_sources(self, scope: ProcessingScope) -> dict[str, tuple[str, ...]]:
+        ...
+
     # Public Method: Retrieve the processing-status overview of the tracking
     # tables, mirroring the display of the legacy status command.
     def get_status(self) -> TrackingStatus:

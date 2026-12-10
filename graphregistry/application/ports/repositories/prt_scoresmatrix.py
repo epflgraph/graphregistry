@@ -35,6 +35,12 @@ class ScoresMatrixRepository(Protocol):
     def consolidate_matrix(self, type_pair: EdgeTypePair, params: ScoreConsolidationParams, update_averages: bool = False, actions: ActionSet = ('commit',)) -> None:
         ...
 
+    # Public Method: Select the canonical edge families shared by legacy and
+    # native workflows. Configured education/research pairs and active ontology
+    # pairs are intersected with the scores-active scope without reading data.
+    def select_matrix_pairs(self, scope: ProcessingScope) -> list[EdgeTypePair]:
+        ...
+
     # Public Method: Compose calculation and consolidation over the edge
     # families selected by the processing scope and the scores configuration,
     # mirroring the legacy update_scores_matrix command.

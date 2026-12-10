@@ -10,14 +10,19 @@
 //! concept, dense arrays collect their numerators and distinct overlap counts,
 //! and a touched-target list restores every accumulator to zero before the next
 //! source reuses it. Candidate filtering, directed top-N selection, and tuple
-//! construction all happen in that worker; no global mutable state is involved.
+//! construction all happen in that worker. Interactive progress uses Indicatif;
+//! nohup-friendly progress serializes actual completion milestones with one shared
+//! per-run mutex. Neither reporting mode requires process-global mutable state.
 
+use chrono::Local;
 use indicatif::{ProgressBar, ProgressStyle};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::time::Instant;
 
 /// The Python result keeps the original identifiers alongside the selected
 /// metric's numerator, the complete-vector L2 norms and weight sums, the exact
@@ -41,6 +46,27 @@ impl SimilarityMetric {
             "tanimoto" => Ok(Self::Tanimoto),
             _ => Err(PyErr::new::<PyValueError, _>(format!(
                 "unknown metric `{metric}`; supported metrics are `cosine`, `weighted_jaccard`, and `tanimoto`"
+            ))),
+        }
+    }
+}
+
+/// Progress defaults to the established interactive Indicatif bar. The alternative
+/// writes real cumulative completion milestones for redirected logs, never guesses
+/// future percentages and never uses terminal redraw control sequences.
+#[derive(Clone, Copy)]
+enum ProgressMode {
+    Bar,
+    Lines,
+}
+
+impl ProgressMode {
+    fn parse(progress_mode: &str) -> PyResult<Self> {
+        match progress_mode {
+            "bar" => Ok(Self::Bar),
+            "lines" => Ok(Self::Lines),
+            _ => Err(PyErr::new::<PyValueError, _>(format!(
+                "unknown progress_mode `{progress_mode}`; supported modes are `bar` and `lines`"
             ))),
         }
     }
@@ -346,6 +372,7 @@ impl PreparedScoring {
         &self,
         source_batch: &[usize],
         progress: Option<&ProgressBar>,
+        line_progress: Option<&Mutex<LineProgress>>,
     ) -> Vec<ScoredPair> {
         let object_count = self.input.objects.len();
         source_batch
@@ -361,9 +388,7 @@ impl PreparedScoring {
                 |(numerators, shared_counts, touched), &source_index| {
                     let source = &self.input.objects[source_index];
                     if source.norm == 0.0 || self.top_n == Some(0) {
-                        if let Some(bar) = progress {
-                            bar.inc(1);
-                        }
+                        increment_progress(progress, line_progress, self.sources.len());
                         return Vec::new();
                     }
 
@@ -450,9 +475,7 @@ impl PreparedScoring {
                     candidates.sort_unstable_by(|left, right| {
                         compare_candidates(left, right, &self.input.objects)
                     });
-                    if let Some(bar) = progress {
-                        bar.inc(1);
-                    }
+                    increment_progress(progress, line_progress, self.sources.len());
                     candidates
                         .into_iter()
                         .map(|candidate| {
@@ -477,24 +500,209 @@ impl PreparedScoring {
     }
 }
 
-/// Construct one global progress reporter for an entire source selection. Batch
-/// iterators retain this reporter across calls, so positions never restart at zero.
+/// Estimate remaining time from the completed fraction only when enough completed
+/// work exists for a meaningful average. This cannot predict a future I/O stall,
+/// but unlike a windowed sampler it cannot confuse recent and cumulative throughput.
+fn average_remaining_seconds(
+    completed: u64,
+    total: u64,
+    elapsed_seconds: f64,
+) -> Option<(f64, f64)> {
+    if completed == 0
+        || completed >= total
+        || !elapsed_seconds.is_finite()
+        || elapsed_seconds <= 0.0
+    {
+        return None;
+    }
+    let rate = completed as f64 / elapsed_seconds;
+    let seconds = (total - completed) as f64 / rate;
+    rate.is_finite().then_some((rate, seconds))
+}
+
+/// Format seconds as a compact human-readable estimate with explicit units.
+fn display_duration(seconds: f64) -> String {
+    let seconds = seconds.ceil().max(0.0) as u64;
+    if seconds >= 3600 {
+        format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}s", seconds)
+    }
+}
+
+/// Format one plain output line from an actual completion count. Cumulative mean
+/// remaining time is omitted before work starts and after completion, where no
+/// estimate is meaningful; elapsed time still describes observed work only.
+fn format_progress_line(
+    timestamp: &str,
+    progress_label: &str,
+    percent: u64,
+    completed: u64,
+    total: u64,
+    elapsed_seconds: f64,
+) -> String {
+    let remaining = average_remaining_seconds(completed, total, elapsed_seconds)
+        .map(|(_rate, seconds)| format!(", mean remaining={}", display_duration(seconds)))
+        .unwrap_or_default();
+    format!(
+        "[{timestamp}] Rust {progress_label}: {percent}% complete ({completed}/{total} objects, elapsed={}{remaining})",
+        display_duration(elapsed_seconds)
+    )
+}
+
+/// LineProgress serializes both the actual source count and milestone cursor.
+/// A fast worker can cross several deciles before printing, so advancement loops
+/// through every crossed label in order instead of emitting only the newest one.
+struct LineProgress {
+    total: u64,
+    completed: u64,
+    next_milestone: u64,
+    started: Instant,
+    label: String,
+}
+
+impl LineProgress {
+    fn new(total: u64, progress_label: &str) -> Self {
+        Self {
+            total,
+            completed: 0,
+            next_milestone: 10,
+            started: Instant::now(),
+            label: progress_label.replace(['\r', '\n'], " "),
+        }
+    }
+
+    /// Render the one initial zero-percent observation without advancing the count.
+    fn initial_at(&self, timestamp: &str, elapsed_seconds: f64) -> String {
+        format_progress_line(
+            timestamp,
+            &self.label,
+            0,
+            self.completed,
+            self.total,
+            elapsed_seconds,
+        )
+    }
+
+    /// Record one completion at a deterministic observation point and return every
+    /// newly reached decile. The same pure formatting path serves tests and live output.
+    fn advance_at(&mut self, timestamp: &str, elapsed_seconds: f64) -> Vec<String> {
+        if self.completed >= self.total {
+            return Vec::new();
+        }
+        self.completed += 1;
+        let reached_percent = ((u128::from(self.completed) * 100) / u128::from(self.total)) as u64;
+        let mut lines = Vec::new();
+        while self.next_milestone <= reached_percent && self.next_milestone <= 100 {
+            lines.push(format_progress_line(
+                timestamp,
+                &self.label,
+                self.next_milestone,
+                self.completed,
+                self.total,
+                elapsed_seconds,
+            ));
+            self.next_milestone += 10;
+        }
+        lines
+    }
+
+    fn initial(&self) -> String {
+        self.initial_at(
+            &Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            self.started.elapsed().as_secs_f64(),
+        )
+    }
+
+    fn advance(&mut self) -> Vec<String> {
+        self.advance_at(
+            &Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+            self.started.elapsed().as_secs_f64(),
+        )
+    }
+}
+
+/// Advance one actual source through exactly one selected reporter. Bar updates
+/// keep their atomic Indicatif position and cumulative mean ETA; line updates hold
+/// the mutex through output so parallel workers cannot reorder or repeat deciles.
+fn increment_progress(
+    progress: Option<&ProgressBar>,
+    line_progress: Option<&Mutex<LineProgress>>,
+    source_total: usize,
+) {
+    if let Some(bar) = progress {
+        bar.inc(1);
+        if let Some((rate, seconds)) = average_remaining_seconds(
+            bar.position(),
+            source_total as u64,
+            bar.elapsed().as_secs_f64(),
+        ) {
+            bar.set_message(format!(
+                "{rate:.4}/s | mean remaining {}",
+                display_duration(seconds)
+            ));
+        }
+        return;
+    }
+
+    let Some(line_progress) = line_progress else {
+        return;
+    };
+    let mut reporter = line_progress
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for line in reporter.advance() {
+        eprintln!("{line}");
+    }
+}
+
+/// Convert the selected source count once for either progress representation.
+fn source_total(source_count: usize) -> PyResult<u64> {
+    u64::try_from(source_count).map_err(|_| {
+        PyErr::new::<PyValueError, _>("source count cannot be represented by the progress reporter")
+    })
+}
+
+/// Construct the default global Indicatif reporter for an entire source selection.
+/// Batch iterators retain it across calls, so positions never restart at zero.
 fn make_progress(source_count: usize, progress_label: &str) -> PyResult<Option<ProgressBar>> {
     if source_count == 0 {
         return Ok(None);
     }
-    let source_total = u64::try_from(source_count).map_err(|_| {
-        PyErr::new::<PyValueError, _>("source count cannot be represented by the progress reporter")
-    })?;
-    let bar = ProgressBar::new(source_total);
+    let bar = ProgressBar::new(source_total(source_count)?);
     let safe_label = progress_label.replace('{', "[").replace('}', "]");
     bar.set_style(
         ProgressStyle::with_template(
-            &format!("{{spinner:.green}} Rust {safe_label} scoring [{{elapsed_precise}}] [{{bar:36.cyan/blue}}] {{pos}}/{{len}} objects ({{percent}}%) | {{per_sec}} | ETA {{eta}}"),
+            &format!("{{spinner:.green}} Rust {safe_label} scoring [{{elapsed_precise}}] [{{bar:36.cyan/blue}}] {{pos}}/{{len}} objects ({{percent}}%) | {{msg}}"),
         )
         .expect("the fixed native progress template must be valid"),
     );
     Ok(Some(bar))
+}
+
+/// Construct the nohup-friendly reporter and immediately expose genuine zero work.
+/// Empty selections remain completely silent because there is no total to report.
+fn make_line_progress(
+    source_count: usize,
+    progress_label: &str,
+) -> PyResult<Option<Mutex<LineProgress>>> {
+    if source_count == 0 {
+        return Ok(None);
+    }
+    let reporter = Mutex::new(LineProgress::new(
+        source_total(source_count)?,
+        progress_label,
+    ));
+    eprintln!(
+        "{}",
+        reporter
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .initial()
+    );
+    Ok(Some(reporter))
 }
 
 /// Retain one prepared index and one global progress bar while returning results
@@ -507,6 +715,7 @@ struct ObjectScoreBatchIterator {
     batch_size: usize,
     position: usize,
     progress: Option<ProgressBar>,
+    line_progress: Option<Mutex<LineProgress>>,
     progress_finished: bool,
 }
 
@@ -535,6 +744,7 @@ impl ObjectScoreBatchIterator {
         let rows = self.scoring.score_batch(
             &self.scoring.sources[self.position..batch_end],
             self.progress.as_ref(),
+            self.line_progress.as_ref(),
         );
         self.position = batch_end;
         if self.position == self.scoring.sources.len() {
@@ -548,7 +758,7 @@ impl ObjectScoreBatchIterator {
 impl ObjectScoreBatchIterator {
     /// Prepare opaque vectors once and configure incremental source-batch scoring.
     #[new]
-    #[pyo3(signature = (objects, source_ids=None, alpha=1.0, min_shared_concepts=1, min_similarity=0.0, top_n=None, metric="cosine", use_idf=false, progress_label="objects", batch_size=128))]
+    #[pyo3(signature = (objects, source_ids=None, alpha=1.0, min_shared_concepts=1, min_similarity=0.0, top_n=None, metric="cosine", use_idf=false, progress_label="objects", batch_size=128, progress_mode="bar"))]
     fn new(
         objects: Vec<(String, Vec<(String, f64)>)>,
         source_ids: Option<Vec<String>>,
@@ -560,7 +770,9 @@ impl ObjectScoreBatchIterator {
         use_idf: bool,
         progress_label: &str,
         batch_size: usize,
+        progress_mode: &str,
     ) -> PyResult<Self> {
+        let progress_mode = ProgressMode::parse(progress_mode)?;
         if batch_size == 0 {
             return Err(PyErr::new::<PyValueError, _>(
                 "batch_size must be greater than zero",
@@ -576,12 +788,19 @@ impl ObjectScoreBatchIterator {
             metric,
             use_idf,
         )?;
-        let progress = make_progress(scoring.sources.len(), progress_label)?;
+        let (progress, line_progress) = match progress_mode {
+            ProgressMode::Bar => (make_progress(scoring.sources.len(), progress_label)?, None),
+            ProgressMode::Lines => (
+                None,
+                make_line_progress(scoring.sources.len(), progress_label)?,
+            ),
+        };
         Ok(Self {
             scoring,
             batch_size,
             position: 0,
             progress,
+            line_progress,
             progress_finished: false,
         })
     }
@@ -597,7 +816,7 @@ impl ObjectScoreBatchIterator {
 /// Its return shape remains one flat list whose numerical and ordering semantics
 /// exactly match incremental batches concatenated in source order.
 #[pyfunction]
-#[pyo3(signature = (objects, source_ids=None, alpha=1.0, min_shared_concepts=1, min_similarity=0.0, top_n=None, metric="cosine", use_idf=false, progress_label="objects"))]
+#[pyo3(signature = (objects, source_ids=None, alpha=1.0, min_shared_concepts=1, min_similarity=0.0, top_n=None, metric="cosine", use_idf=false, progress_label="objects", progress_mode="bar"))]
 pub fn score_objects(
     objects: Vec<(String, Vec<(String, f64)>)>,
     source_ids: Option<Vec<String>>,
@@ -608,7 +827,11 @@ pub fn score_objects(
     metric: &str,
     use_idf: bool,
     progress_label: &str,
+    progress_mode: &str,
 ) -> PyResult<Vec<ScoredPair>> {
+    // Parse display policy before preparation so a typo cannot trigger expensive work.
+    let progress_mode = ProgressMode::parse(progress_mode)?;
+
     // Legacy callers still request one full result, but preparation and scoring
     // logic are identical to the bounded iterator rather than a parallel copy.
     let scoring = PreparedScoring::new(
@@ -621,8 +844,14 @@ pub fn score_objects(
         metric,
         use_idf,
     )?;
-    let progress = make_progress(scoring.sources.len(), progress_label)?;
-    let rows = scoring.score_batch(&scoring.sources, progress.as_ref());
+    let (progress, line_progress) = match progress_mode {
+        ProgressMode::Bar => (make_progress(scoring.sources.len(), progress_label)?, None),
+        ProgressMode::Lines => (
+            None,
+            make_line_progress(scoring.sources.len(), progress_label)?,
+        ),
+    };
+    let rows = scoring.score_batch(&scoring.sources, progress.as_ref(), line_progress.as_ref());
     if let Some(bar) = progress {
         bar.finish_with_message("object scoring complete");
     }
@@ -633,7 +862,7 @@ pub fn score_objects(
 /// New integrations call the object-generic API accepting the same sparse vectors,
 /// metrics, source scopes, and optional progress labels.
 #[pyfunction]
-#[pyo3(name = "score_courses", signature = (objects, source_ids=None, alpha=1.0, min_shared_concepts=1, min_similarity=0.0, top_n=None, metric="cosine", use_idf=false, progress_label="objects"))]
+#[pyo3(name = "score_courses", signature = (objects, source_ids=None, alpha=1.0, min_shared_concepts=1, min_similarity=0.0, top_n=None, metric="cosine", use_idf=false, progress_label="objects", progress_mode="bar"))]
 fn score_courses_compat(
     objects: Vec<(String, Vec<(String, f64)>)>,
     source_ids: Option<Vec<String>>,
@@ -644,6 +873,7 @@ fn score_courses_compat(
     metric: &str,
     use_idf: bool,
     progress_label: &str,
+    progress_mode: &str,
 ) -> PyResult<Vec<ScoredPair>> {
     score_objects(
         objects,
@@ -655,6 +885,7 @@ fn score_courses_compat(
         metric,
         use_idf,
         progress_label,
+        progress_mode,
     )
 }
 
@@ -701,6 +932,7 @@ mod tests {
             "cosine",
             false,
             "objects",
+            "bar",
         )
     }
 
@@ -848,6 +1080,7 @@ mod tests {
             "weighted_jaccard",
             false,
             "objects",
+            "bar",
         )
         .unwrap();
         let higher_target = score_objects(
@@ -863,6 +1096,7 @@ mod tests {
             "weighted-jaccard",
             false,
             "objects",
+            "bar",
         )
         .unwrap();
 
@@ -893,6 +1127,7 @@ mod tests {
             "tanimoto",
             false,
             "objects",
+            "bar",
         )
         .unwrap();
 
@@ -922,6 +1157,7 @@ mod tests {
             "cosine",
             false,
             "objects",
+            "bar",
         )
         .unwrap();
 
@@ -956,6 +1192,7 @@ mod tests {
             "cosine",
             false,
             "objects",
+            "bar",
         )
         .unwrap();
         let idf_rows = score_objects(
@@ -968,6 +1205,7 @@ mod tests {
             "cosine",
             true,
             "objects",
+            "bar",
         )
         .unwrap();
 
@@ -997,6 +1235,7 @@ mod tests {
             "euclidean",
             false,
             "objects",
+            "bar",
         )
         .expect_err("an unknown metric must fail before payload processing");
 
@@ -1072,6 +1311,7 @@ mod tests {
             "cosine",
             true,
             "objects",
+            "bar",
         )
         .unwrap();
         let mut batches = ObjectScoreBatchIterator::new(
@@ -1085,6 +1325,7 @@ mod tests {
             true,
             "objects",
             2,
+            "bar",
         )
         .unwrap();
 
@@ -1121,6 +1362,7 @@ mod tests {
             false,
             "objects",
             2,
+            "bar",
         )
         .unwrap();
 
@@ -1152,6 +1394,7 @@ mod tests {
             false,
             "objects",
             1,
+            "bar",
         )
         .unwrap();
 
@@ -1170,6 +1413,138 @@ mod tests {
     }
 
     #[test]
+    fn lines_emit_every_ordered_decile_across_batches_and_never_repeat_completion() {
+        let mut progress = LineProgress::new(25, "objects");
+        let mut lines = vec![progress.initial_at("test-time", 0.0)];
+
+        // Uneven simulated source batches cross several deciles at once. The helper
+        // must retain one counter and one milestone cursor throughout all three batches.
+        for batch_size in [7, 7, 11] {
+            for _ in 0..batch_size {
+                lines.extend(progress.advance_at("test-time", 10.0));
+            }
+        }
+
+        let percentages: Vec<u64> = lines
+            .iter()
+            .map(|line| {
+                line.split(": ")
+                    .nth(1)
+                    .unwrap()
+                    .split('%')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(percentages, (0..=100).step_by(10).collect::<Vec<_>>());
+        assert_eq!(
+            lines[0],
+            "[test-time] Rust objects: 0% complete (0/25 objects, elapsed=0s)"
+        );
+        assert!(lines.last().unwrap().contains("(25/25 objects,"));
+        assert!(!lines.last().unwrap().contains("mean remaining"));
+        assert!(lines.iter().all(|line| !line.contains(['\r', '\x1b'])));
+
+        // Further completion requests are idempotent, which is also the behavior used
+        // by repeated iterator calls after exhaustion.
+        assert!(progress.advance_at("test-time", 11.0).is_empty());
+        assert_eq!(progress.completed, 25);
+        assert_eq!(progress.next_milestone, 110);
+        assert!(make_line_progress(0, "objects").unwrap().is_none());
+    }
+
+    #[test]
+    fn line_progress_keeps_one_actual_count_across_native_batches() {
+        let payload = vec![
+            object("A", &[("x", 1.0)]),
+            object("B", &[("x", 1.0)]),
+            object("C", &[("x", 1.0)]),
+        ];
+        let mut batches = ObjectScoreBatchIterator::new(
+            payload,
+            None,
+            1.0,
+            1,
+            0.0,
+            Some(1),
+            "cosine",
+            false,
+            "objects",
+            1,
+            "lines",
+        )
+        .unwrap();
+
+        // The line reporter replaces rather than supplements the default bar and uses
+        // the same global source count even though only one source is scored per call.
+        assert!(batches.progress.is_none());
+        for expected in 1..=3 {
+            assert!(batches.next_rows().is_some());
+            assert_eq!(
+                batches
+                    .line_progress
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .completed,
+                expected
+            );
+        }
+        assert!(batches.next_rows().is_none());
+        assert_eq!(
+            batches
+                .line_progress
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .completed,
+            3
+        );
+    }
+
+    #[test]
+    fn invalid_progress_mode_is_rejected_before_input_preparation() {
+        let error = match ObjectScoreBatchIterator::new(
+            Vec::new(),
+            None,
+            1.0,
+            1,
+            0.0,
+            None,
+            "also-invalid",
+            false,
+            "objects",
+            128,
+            "tty",
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("an unknown progress mode must fail"),
+        };
+        assert!(error.to_string().contains("unknown progress_mode `tty`"));
+
+        let direct_error = score_objects(
+            Vec::new(),
+            None,
+            1.0,
+            1,
+            0.0,
+            None,
+            "also-invalid",
+            false,
+            "objects",
+            "tty",
+        )
+        .expect_err("the materializing entry point validates the same mode first");
+        assert!(direct_error
+            .to_string()
+            .contains("unknown progress_mode `tty`"));
+    }
+
+    #[test]
     fn oversized_and_empty_batches_have_distinct_completion_semantics() {
         let mut oversized = ObjectScoreBatchIterator::new(
             vec![object("A", &[("x", 1.0)]), object("B", &[("x", 1.0)])],
@@ -1182,6 +1557,7 @@ mod tests {
             false,
             "objects",
             100,
+            "bar",
         )
         .unwrap();
 
@@ -1200,6 +1576,7 @@ mod tests {
             false,
             "objects",
             128,
+            "bar",
         )
         .unwrap();
         assert!(empty.next_rows().is_none());
@@ -1217,6 +1594,7 @@ mod tests {
             false,
             "objects",
             128,
+            "bar",
         )
         .unwrap();
         assert_eq!(zero_norm.next_rows(), Some(Vec::new()));
@@ -1236,6 +1614,7 @@ mod tests {
             false,
             "objects",
             0,
+            "bar",
         ) {
             Err(error) => error,
             Ok(_) => panic!("a zero source batch cannot make progress"),
@@ -1244,5 +1623,16 @@ mod tests {
         assert!(error
             .to_string()
             .contains("batch_size must be greater than zero"));
+    }
+
+    /// Verify ETA uses elapsed completed work, including realistic large progress.
+    #[test]
+    fn remaining_time_uses_one_global_average_rate() {
+        let (rate, seconds) = average_remaining_seconds(15_782, 21_513, 2_071.0).unwrap();
+        assert!((rate - 7.620).abs() < 0.01);
+        assert!((seconds - 752.053).abs() < 0.01);
+        assert_eq!(display_duration(seconds), "12m33s");
+        assert_eq!(average_remaining_seconds(0, 100, 10.0), None);
+        assert_eq!(average_remaining_seconds(100, 100, 10.0), None);
     }
 }

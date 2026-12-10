@@ -16,6 +16,7 @@ extension-module = ["pyo3/extension-module"]
 auto-initialize = ["pyo3/auto-initialize"]
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 indicatif = "0.17"
 pyo3 = "0.23"
 rayon = "1.10"

@@ -173,7 +173,12 @@ class RustCourseSimilarityGateway:
         *,
         source_object_type: str = 'Course',
         target_object_type: str = 'Course',
+        progress_mode: str = 'bar',
     ) -> list[CoursePairScore]:
+        # Validate display policy before importing native code or preparing any vectors.
+        # The interactive bar remains the default; lines emit only cumulative deciles.
+        if progress_mode not in ('bar', 'lines'):
+            raise ValueError("progress_mode must be either 'bar' or 'lines'")
         if self._module is None:
             self._module = self._module_loader()
         payload, native_source_ids, native_object_keys = self._payload(
@@ -202,6 +207,7 @@ class RustCourseSimilarityGateway:
             top_n               = native_top_n,
             metric              = params.metric,
             use_idf             = params.use_idf,
+            progress_mode       = progress_mode,
         )
 
         # Native candidates include every vector needed for source calculations. For
@@ -232,9 +238,12 @@ class RustCourseSimilarityGateway:
         *,
         source_object_type: str = 'Course',
         target_object_type: str = 'Course',
+        progress_mode: str = 'bar',
     ) -> Iterator[list[CoursePairScore]]:
-        # Reject a nonpositive size when iteration starts, matching native validation
-        # and preventing a source cursor that could never advance to completion.
+        # Reject invalid iteration policy before importing native code or preparing
+        # vectors. The default is the interactive bar; lines provide plain nohup logs.
+        if progress_mode not in ('bar', 'lines'):
+            raise ValueError("progress_mode must be either 'bar' or 'lines'")
         if batch_size <= 0:
             raise ValueError('batch_size must be greater than zero')
         if self._module is None:
@@ -255,8 +264,8 @@ class RustCourseSimilarityGateway:
             else native_source_ids
         )
         native_top_n = params.top_n if source_object_type == target_object_type else None
-        # Construct the target index without writing console messages: Indicatif
-        # exclusively owns interactive output from its first frame onward.
+        # Construct the target index once. Bar mode delegates interactive display to
+        # Indicatif, while line mode starts its one global 0% milestone immediately.
         batches = self._module.ObjectScoreBatchIterator(
             payload,
             native_source_selection,
@@ -268,6 +277,7 @@ class RustCourseSimilarityGateway:
             metric              = params.metric,
             use_idf             = params.use_idf,
             batch_size          = batch_size,
+            progress_mode       = progress_mode,
         )
         # The native iterator now owns its prepared vectors and postings, so retaining
         # the duplicated Python payload for the rest of the run would waste corpus RAM.
@@ -323,8 +333,12 @@ class PythonReferenceBatchIterator:
         use_idf: bool = False,
         progress_label: str = 'objects',
         batch_size: int = 128,
+        progress_mode: str = 'bar',
     ) -> None:
-        # A nonpositive source count would strand the cursor and hide exhaustion.
+        # Match native argument validation even though this arithmetic reference does
+        # not draw progress itself. A nonpositive batch would strand the source cursor.
+        if progress_mode not in ('bar', 'lines'):
+            raise ValueError("progress_mode must be either 'bar' or 'lines'")
         if batch_size <= 0:
             raise ValueError('batch_size must be greater than zero')
         self._source_ids = (
@@ -348,6 +362,7 @@ class PythonReferenceBatchIterator:
             metric,
             use_idf,
             progress_label,
+            progress_mode,
         )
 
     # Public Method: Return rows only for the next source slice, preserving empty
@@ -382,8 +397,12 @@ class PythonReferenceNativeModule:
         metric: str = 'cosine',
         use_idf: bool = False,
         progress_label: str = 'objects',
+        progress_mode: str = 'bar',
     ) -> list[tuple[str, str, float, int, float, float, float, float, float]]:
-        # Display metadata is irrelevant to this explicit arithmetic reference.
+        # Display metadata is irrelevant to this explicit arithmetic reference, but
+        # its accepted values remain aligned with the native calling contract.
+        if progress_mode not in ('bar', 'lines'):
+            raise ValueError("progress_mode must be either 'bar' or 'lines'")
         del progress_label
         metric = metric.replace('-', '_')
         if metric not in ('cosine', 'weighted_jaccard', 'tanimoto'):

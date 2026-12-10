@@ -1,13 +1,14 @@
 # graphregistry/application/operations/ops_rustscoresmatrix.py
-# Orchestrate opt-in native scoring for canonical object-type pairs without
-# retaining a complete result matrix. A run loads one active association snapshot,
-# streams deterministic source batches, optionally transacts each _RUST publication,
-# and reports counts accumulated independently of the pairs themselves.
+# Orchestrate native scoring for canonical object-type pairs without retaining a
+# complete result matrix. A run loads one active association snapshot, streams
+# deterministic source batches, optionally transacts each _RUST publication, and
+# supports typed pending sources in either canonical or reverse orientation.
 from __future__ import annotations
+from collections.abc import Mapping
 from loguru import logger as sysmsg
 from graphregistry.application.ports.gateways.prt_objectsimilarity import CourseSimilarityScorer
 from graphregistry.application.ports.repositories.prt_rustscoresmatrix import RustScoresMatrixRepository
-from graphregistry.domain.models.pipeline.mdl_scores import PoweredCosineParams, RustScoresMatrixStats
+from graphregistry.domain.models.pipeline.mdl_scores import CoursePairScore, PoweredCosineParams, RustScoresMatrixStats
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
 from graphregistry.domain.types import ActionSet
 
@@ -28,14 +29,19 @@ class RustScoresMatrixOperations:
         repository: RustScoresMatrixRepository,
         scorer: CourseSimilarityScorer,
         source_batch_size: int = 128,
+        progress_mode: str = 'bar',
     ) -> None:
-        # A positive limit is required even for empty snapshots so every operation
-        # has a well-defined forward-progress contract before native iteration begins.
+        # Validate inexpensive execution options before a caller can initiate snapshot
+        # extraction. Interactive bars remain the default; lines are real ordered
+        # cumulative milestones, not an estimate or a terminal-redraw alternative.
         if source_batch_size <= 0:
             raise ValueError('source_batch_size must be greater than zero')
+        if progress_mode not in ('bar', 'lines'):
+            raise ValueError("progress_mode must be either 'bar' or 'lines'")
         self.repository = repository
         self.scorer = scorer
         self.source_batch_size = source_batch_size
+        self.progress_mode = progress_mode
 
     # Public Method: Preserve established Course-to-Course callers by constructing
     # its canonical family and delegating to the generic typed operation.
@@ -52,15 +58,47 @@ class RustScoresMatrixOperations:
             actions           = actions,
         )
 
-    # Public Method: Extract all vectors for both canonical endpoint types, restrict
-    # calculations to the requested source population, and optionally publish pairs.
-    # Evaluation performs no writes; empty actions avoid reads and native loading.
+    # Internal Method: Swap reverse-oriented cross-type native rows into their
+    # canonical endpoint orientation before publication. IDs, types, norms, and
+    # optional weight sums move together; already canonical fake or native rows
+    # pass through unchanged so canonicalization is idempotent.
+    @staticmethod
+    def _canonicalize_reverse_pair(
+        pair: CoursePairScore,
+        canonical: EdgeTypePair,
+    ) -> CoursePairScore:
+        # Only an actual reverse cross-type orientation needs transformation; a
+        # same-type pair retains the repository's lexical canonicalization policy.
+        if canonical.from_object_type == canonical.to_object_type:
+            return pair
+        if (
+            pair.from_object_type != canonical.to_object_type
+            or pair.to_object_type != canonical.from_object_type
+        ):
+            return pair
+        return pair.model_copy(update={
+            'from_object_type' : pair.to_object_type,
+            'from_object_id'   : pair.to_object_id,
+            'to_object_type'   : pair.from_object_type,
+            'to_object_id'     : pair.from_object_id,
+            'from_norm'        : pair.to_norm,
+            'to_norm'          : pair.from_norm,
+            'from_weight_sum'  : pair.to_weight_sum,
+            'to_weight_sum'    : pair.from_weight_sum,
+        })
+
+    # Public Method: Extract both canonical endpoint vectors once, then calculate
+    # either a manual source selection or typed pending-source directions. Pending
+    # reverse sources are scored against the complete opposite population and swapped
+    # back before publication; shared invalidation covers every affected endpoint.
+    # Omitting pending_sources_by_type preserves the original full/manual semantics.
     def update_object_pair(
         self,
         type_pair: EdgeTypePair,
         params: PoweredCosineParams,
         source_object_ids: tuple[str, ...] | None = None,
         actions: ActionSet = ('commit',),
+        pending_sources_by_type: Mapping[str, tuple[str, ...]] | None = None,
     ) -> RustScoresMatrixStats:
         # Preserve the established no-action contract before canonicalization or data
         # access, so an accidental empty request cannot initiate a full type snapshot.
@@ -69,57 +107,136 @@ class RustScoresMatrixOperations:
             return RustScoresMatrixStats()
         canonical = type_pair.canonical_order
 
-        # Extraction narrows only to required populations, while native source and target
-        # selection retains every candidate needed for this pair's complete metrics.
+        # Restrict pending input to this pair's actual endpoint types. Empty typed
+        # snapshots are a true no-op: they must not validate, load vectors, import the
+        # native module, score, or tombstone existing results. Unrelated map entries
+        # cannot turn this pair into work, and dual source selectors are ambiguous.
+        pending = None
+        if pending_sources_by_type is not None:
+            if source_object_ids is not None:
+                raise ValueError('Use either source_object_ids or pending_sources_by_type, not both')
+            pending = {
+                object_type: tuple(pending_sources_by_type.get(object_type, ()))
+                for object_type in dict.fromkeys(canonical.as_tuple)
+            }
+            if not any(pending.values()):
+                return RustScoresMatrixStats()
+
+            # Reject every nonexistent or deleted pending ID against its authoritative
+            # type catalog before loading a corpus or beginning either scoring direction.
+            for object_type, object_ids in pending.items():
+                if object_ids:
+                    self.repository.validate_object_sources(
+                        source_object_type = object_type,
+                        source_object_ids  = object_ids,
+                        actions            = actions,
+                    )
+
+        # All relevant orientations reuse this one complete association snapshot.
+        # Native preparation still occurs separately per direction when both expire;
+        # this intentionally favors straightforward correctness over prepared-once reuse.
         associations = self.repository.load_object_scores(
             type_pair         = canonical,
             min_concept_score = params.min_concept_score,
             actions           = actions,
         )
-        # Validate only explicit source IDs against their actual source-type catalog.
-        # Full runs infer the complete source population within the typed gateway.
-        if source_object_ids is not None:
+
+        # Manual callers retain their original canonical source validation after the
+        # snapshot read. Full runs infer the source population inside the typed gateway.
+        if pending is None and source_object_ids is not None:
             self.repository.validate_object_sources(
                 source_object_type = canonical.from_object_type,
                 source_object_ids  = source_object_ids,
                 actions            = actions,
             )
+
+        # Build only nonempty requested directions. Same-type families run once, while
+        # cross-type families run canonical A-to-B and reverse B-to-A serially so each
+        # typed expiry population receives complete targets of the other type.
+        if pending is None:
+            directions = [(
+                canonical.from_object_type,
+                canonical.to_object_type,
+                source_object_ids,
+                False,
+            )]
+        elif canonical.from_object_type == canonical.to_object_type:
+            directions = [(
+                canonical.from_object_type,
+                canonical.to_object_type,
+                pending[canonical.from_object_type],
+                False,
+            )]
+        else:
+            directions = []
+            canonical_ids = pending[canonical.from_object_type]
+            reverse_ids = pending[canonical.to_object_type]
+            if canonical_ids:
+                directions.append((
+                    canonical.from_object_type,
+                    canonical.to_object_type,
+                    canonical_ids,
+                    False,
+                ))
+            if reverse_ids:
+                directions.append((
+                    canonical.to_object_type,
+                    canonical.from_object_type,
+                    reverse_ids,
+                    True,
+                ))
+
+        # The first committed publication across both directions invalidates the union
+        # of typed pending endpoints. Later opposite-direction rows only upsert, even
+        # when the first direction yielded an empty batch or no native batches at all.
         stats = RustScoresMatrixStats(input_associations=len(associations))
-        batches = self.scorer.score_object_batches(
-            associations       = associations,
-            params             = params,
-            source_object_ids  = source_object_ids,
-            batch_size         = self.source_batch_size,
-            source_object_type = canonical.from_object_type,
-            target_object_type = canonical.to_object_type,
-        )
-
-        # Only the first publication invalidates old scope, including when that batch
-        # contains no pairs. Thereafter fresh upserts must not tombstone earlier batches;
-        # an interrupted run therefore leaves unrefreshed rows deleted, not falsely fresh.
         invalidate = True
-        for pairs in batches:
-            stats.ranked_pairs += len(pairs)
-            if 'commit' in actions:
-                stats.persisted_pairs += self.repository.publish_object_pairs(
-                    pairs             = pairs,
-                    type_pair         = canonical,
-                    source_object_ids = source_object_ids,
-                    actions           = actions,
-                    invalidate        = invalidate,
-                )
-                invalidate = False
-
-        # A selection with no native source batches still preserves legacy lifecycle
-        # behavior by issuing exactly one empty invalidating publication on commit.
-        if 'commit' in actions and invalidate:
-            self.repository.publish_object_pairs(
-                pairs             = [],
-                type_pair         = canonical,
-                source_object_ids = source_object_ids,
-                actions           = actions,
-                invalidate        = True,
+        last_source_ids = source_object_ids
+        for source_type, target_type, direction_source_ids, reverse in directions:
+            last_source_ids = direction_source_ids
+            batches = self.scorer.score_object_batches(
+                associations       = associations,
+                params             = params,
+                source_object_ids  = direction_source_ids,
+                batch_size         = self.source_batch_size,
+                source_object_type = source_type,
+                target_object_type = target_type,
+                progress_mode      = self.progress_mode,
             )
+            for pairs in batches:
+                if reverse:
+                    pairs = [
+                        self._canonicalize_reverse_pair(pair, canonical)
+                        for pair in pairs
+                    ]
+                stats.ranked_pairs += len(pairs)
+                if 'commit' in actions:
+                    publication = {
+                        'pairs'             : pairs,
+                        'type_pair'         : canonical,
+                        'source_object_ids' : direction_source_ids,
+                        'actions'           : actions,
+                        'invalidate'        : invalidate,
+                    }
+                    if pending is not None:
+                        publication['pending_sources_by_type'] = pending
+                    stats.persisted_pairs += self.repository.publish_object_pairs(**publication)
+                    invalidate = False
+
+        # A nonempty selection with no native batches still needs one empty publication
+        # to tombstone old affected rows. In pending mode this also guarantees that a
+        # first empty direction invalidates the combined scope before later fresh rows.
+        if 'commit' in actions and invalidate:
+            publication = {
+                'pairs'             : [],
+                'type_pair'         : canonical,
+                'source_object_ids' : last_source_ids,
+                'actions'           : actions,
+                'invalidate'        : True,
+            }
+            if pending is not None:
+                publication['pending_sources_by_type'] = pending
+            self.repository.publish_object_pairs(**publication)
 
         # Print/eval modes calculate real candidates while accurately reporting that
         # no cache mutation has happened; mixed commit actions report actual totals.

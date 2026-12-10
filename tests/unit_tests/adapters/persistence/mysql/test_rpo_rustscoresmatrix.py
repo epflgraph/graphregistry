@@ -238,6 +238,26 @@ def test_validate_object_sources_uses_requested_type_and_empty_guard() -> None:
     assert resolver.object_types == ['Person']
     assert len(db.read_calls) == 1
 
+# Public Function: Verify native Category pending sources validate against the actual
+# ontology node catalog and still reject IDs absent among non-deleted category rows.
+def test_validate_category_sources_uses_ontology_catalog() -> None:
+    repository, db, resolver = _repository()
+    db.query_results = [('CAT-1',)]
+
+    # The active Category catalog result passes validation through the ontology branch.
+    repository.validate_object_sources('Category', ('CAT-1',), actions=('eval',))
+
+    # The resolved ontology schema is combined with its Category-specific table.
+    call = db.read_calls[0]
+    assert resolver.object_types == ['Category']
+    assert 'graph_registry.Nodes_N_Category' in call['query']
+    assert 'Nodes_N_Object' not in call['query']
+    assert 'record_deleted = 0' in call['query']
+
+    # A subsequently absent active row is reported before native scoring can begin.
+    with pytest.raises(ValueError, match='CAT-deleted'):
+        repository.validate_object_sources('Category', ('CAT-1', 'CAT-deleted'), actions=('eval',))
+
 # Public Function: Verify both Course orientations collapse to one canonical pair and
 # each matrix receives a typed tombstone update followed by its own batch upsert.
 def test_publish_deduplicates_orientations_and_updates_both_rust_tables() -> None:
@@ -286,13 +306,25 @@ def test_canonical_pairs_swap_same_type_evidence_without_reordering_cross_types(
     assert canonical_same.from_weight_sum == pytest.approx(10.0)
     assert canonical_same.to_weight_sum == pytest.approx(8.0)
 
-    # Cross-type direction is semantic even when lexical ID order points the other way.
+    # Canonical cross-type direction is semantic even when raw ID order points away.
     cross_type = _pair('Z-course', 'A-person', from_type='Course', to_type='Person')
     canonical_cross = MySQLRustScoresMatrixRepository._canonical_pairs([cross_type])[0]
     assert canonical_cross.from_object_id == 'Z-course'
     assert canonical_cross.to_object_id == 'A-person'
     assert canonical_cross.from_norm == pytest.approx(2.0)
     assert canonical_cross.to_weight_sum == pytest.approx(10.0)
+
+    # A reverse Person-to-Course native row collapses to the same typed combination,
+    # moving types, IDs, norms, and weight sums together without a second duplicate.
+    reverse_cross = _pair('A-person', 'Z-course', from_type='Person', to_type='Course')
+    canonicalized = MySQLRustScoresMatrixRepository._canonical_pairs([reverse_cross, canonical_cross])
+    assert len(canonicalized) == 1
+    reversed_result = canonicalized[0]
+    assert reversed_result.from_object_type == 'Course'
+    assert reversed_result.to_object_type == 'Person'
+    assert (reversed_result.from_object_id, reversed_result.to_object_id) == ('Z-course', 'A-person')
+    assert (reversed_result.from_norm, reversed_result.to_norm) == (5.0, 2.0)
+    assert (reversed_result.from_weight_sum, reversed_result.to_weight_sum) == (10.0, 8.0)
 
 # Public Function: Verify configured Person,Publication persistence selects Research
 # tables and focused cross-type tombstones affect only the canonical from endpoint.
@@ -437,6 +469,72 @@ def test_noninvalidating_publication_only_upserts_its_fresh_batch() -> None:
         [], _types('Course', 'Course'), None, actions=('commit',), invalidate=False,
     )
     assert db.engine.connection.calls == calls
+
+# Public Function: Verify cross-type pending invalidation addresses both typed endpoint
+# populations in the same transaction, then opposite-direction upserts do not repeat it.
+def test_pending_cross_type_publication_invalidates_union_once() -> None:
+    repository, db, _resolver = _repository(FakeScoresConfig())
+    pending = {'Person': ('P-1',), 'Publication': ('D-1', 'D-2')}
+    repository.publish_object_pairs(
+        [], _types('Publication', 'Person'), (),
+        actions=('commit',), pending_sources_by_type=pending,
+    )
+
+    # One UPDATE per matrix contains both sides of the OR and only nonempty typed binds.
+    calls = db.engine.connection.calls
+    assert len(calls) == 2
+    for statement, parameters in calls:
+        assert 'from_object_id IN' in statement
+        assert 'OR to_object_id IN' in statement
+        assert 'from_source_ids' in statement and 'to_source_ids' in statement
+        assert parameters['from_object_type'] == 'Person'
+        assert parameters['to_object_type'] == 'Publication'
+        assert parameters['from_source_ids'] == ('P-1',)
+        assert parameters['to_source_ids'] == ('D-1', 'D-2')
+    db.engine.connection.calls.clear()
+
+    # Fresh reverse/native canonical rows upsert without tombstoning the opposite scope.
+    pair = _pair('P-1', 'D-1', from_type='Person', to_type='Publication')
+    persisted = repository.publish_object_pairs(
+        [pair], _types('Person', 'Publication'), ('D-1',),
+        actions=('commit',), invalidate=False, pending_sources_by_type=pending,
+    )
+    calls = db.engine.connection.calls
+    assert persisted == 1
+    assert len(calls) == 2
+    assert all(call[0].lstrip().startswith('INSERT') for call in calls)
+
+# Public Function: Verify same-type pending IDs deduplicate the union and affect either
+# undirected endpoint, matching the existing focused lifecycle with typed input.
+def test_pending_same_type_scope_matches_either_endpoint() -> None:
+    repository, db, _resolver = _repository()
+    pending = {'Course': ('CS-423', 'CS-422', 'CS-423')}
+    repository.publish_object_pairs(
+        [], _types('Course', 'Course'), (),
+        actions=('commit',), pending_sources_by_type=pending,
+    )
+
+    # Both matrix invalidations receive the same sorted unique endpoint union.
+    calls = db.engine.connection.calls
+    assert len(calls) == 2
+    for statement, parameters in calls:
+        assert 'from_object_id IN' in statement
+        assert 'to_object_id IN' in statement
+        assert 'from_source_ids' in statement and 'to_source_ids' in statement
+        assert parameters['from_source_ids'] == ('CS-422', 'CS-423')
+        assert parameters['to_source_ids'] == ('CS-422', 'CS-423')
+
+# Public Function: Verify an explicitly empty pending map neither falls back to full
+# invalidation nor publishes accidental rows or even requests a transactional engine.
+def test_empty_pending_map_skips_publication_and_invalidation() -> None:
+    repository, db, _resolver = _repository()
+    persisted = repository.publish_object_pairs(
+        [_pair()], _types('Course', 'Course'), None,
+        actions=('commit',), pending_sources_by_type={'Course': (), 'Person': ('P-1',)},
+    )
+    assert persisted == 0
+    assert db.engine_calls == []
+    assert db.engine.connection.calls == []
 
 # Public Function: Verify static initialization contains all isolated raw and adjusted
 # domain matrices, with typed unique keys, comparison evidence, and no legacy mutation.

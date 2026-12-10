@@ -1,7 +1,7 @@
 # graphregistry/entrypoints/cli/commands/cmd_devtools.py
 from __future__ import annotations
 from datetime import date, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 import typer
 from tabulate import tabulate
 from graphregistry.common.auxfcn import print_colour
@@ -414,6 +414,7 @@ def cmd_devtools_cache_scores_matrix_rust(
     min_similarity: Annotated[float, typer.Option("--min-similarity", help="Minimum normalized cosine score; 0 disables it.")] = 0.0,
     top_n: Annotated[int, typer.Option("--top-n", help="Neighbours per source; 0 keeps all valid pairs.", min=0)] = 50,
     source_batch_size: Annotated[int, typer.Option("--source-batch-size", help="Sources scored and published per batch; smaller values limit result memory but slow execution.", min=1)] = 128,
+    progress_mode: Annotated[Literal['bar', 'lines'], typer.Option("--progress-mode", help="Native progress: interactive bar (default) or timestamped nohup-friendly 10% lines.")] = 'bar',
     env: Annotated[str, EnvOption()] = DEFAULT_ENV,
     verbose: Annotated[bool, VerboseOption()] = False,
     actions: Annotated[str, typer.Option("--actions", help="Comma-separated actions: print,eval,commit.")] = "print,eval,commit",
@@ -428,6 +429,7 @@ def cmd_devtools_cache_scores_matrix_rust(
         engine_name       = env,
         verbose           = verbose,
         source_batch_size = source_batch_size,
+        progress_mode     = progress_mode,
     )
     stats = operations.update_object_pair(
         type_pair = EdgeTypePair(

@@ -2,6 +2,7 @@
 """Test typed Rust matrix orchestration with in-memory collaborators."""
 from __future__ import annotations
 import weakref
+import pytest
 from graphregistry.application.operations.ops_rustscoresmatrix import RustScoresMatrixOperations
 from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, CoursePairScore, PoweredCosineParams
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
@@ -19,6 +20,8 @@ class FakeRepository:
         self.load_calls = []
         self.validate_calls = []
         self.publish_calls = []
+        self.pending_publish_calls = []
+        self.invalid_sources = set()
 
     # Public Method: Return the fixed shared snapshot and record the canonical pair.
     def load_object_scores(self, type_pair, min_concept_score, actions=('commit',)):
@@ -28,6 +31,9 @@ class FakeRepository:
     # Public Method: Accept requested sources and record their actual type scope.
     def validate_object_sources(self, source_object_type, source_object_ids, actions=('commit',)):
         self.validate_calls.append((source_object_type, source_object_ids, actions))
+        missing = set(source_object_ids).intersection(self.invalid_sources)
+        if missing:
+            raise ValueError(f'Unknown or deleted {source_object_type} IDs: {sorted(missing)}')
 
     # Public Method: Return the canonical Course convenience extraction unchanged.
     def load_course_scores(self, min_concept_score, actions=('commit',)):
@@ -40,8 +46,12 @@ class FakeRepository:
         self.validate_object_sources('Course', source_object_ids, actions)
 
     # Public Method: Record batch publication counts and whether it invalidates scope.
-    def publish_object_pairs(self, pairs, type_pair, source_object_ids, actions=('commit',), invalidate=True):
+    def publish_object_pairs(
+        self, pairs, type_pair, source_object_ids,
+        actions=('commit',), invalidate=True, pending_sources_by_type=None,
+    ):
         self.publish_calls.append((pairs, type_pair.as_tuple, source_object_ids, actions, invalidate))
+        self.pending_publish_calls.append(pending_sources_by_type)
         return len(pairs)
 
     # Public Method: Preserve the original Course-to-Course publication fake.
@@ -60,7 +70,9 @@ class FakeScorer:
     def __init__(self) -> None:
         self.calls = []
         self.batch_size_calls = []
+        self.progress_mode_calls = []
         self.batches = None
+        self.batches_by_orientation = {}
         self.pair = CoursePairScore(
             from_object_id    = 'CS-422',
             to_object_id      = 'CS-423',
@@ -74,21 +86,28 @@ class FakeScorer:
     # Public Method: Capture typed inputs and yield configured source batches.
     def score_object_batches(
         self, associations, params, source_object_ids, batch_size,
-        *, source_object_type='Course', target_object_type='Course',
+        *, source_object_type='Course', target_object_type='Course', progress_mode='bar',
     ):
         self.calls.append((associations, params, source_object_ids, source_object_type, target_object_type))
         self.batch_size_calls.append(batch_size)
-        batches = [[self.pair]] if self.batches is None else self.batches
+        self.progress_mode_calls.append(progress_mode)
+        orientation = (source_object_type, target_object_type)
+        if orientation in self.batches_by_orientation:
+            batches = self.batches_by_orientation[orientation]
+        else:
+            batches = [[self.pair]] if self.batches is None else self.batches
         yield from batches
 
     # Public Method: Preserve the materializing scorer fake for protocol compatibility.
     def score_courses(
         self, associations, params, source_object_ids,
-        *, source_object_type='Course', target_object_type='Course',
+        *, source_object_type='Course', target_object_type='Course', progress_mode='bar',
     ):
         batches = self.score_object_batches(
             associations, params, source_object_ids, 128,
-            source_object_type=source_object_type, target_object_type=target_object_type,
+            source_object_type = source_object_type,
+            target_object_type = target_object_type,
+            progress_mode      = progress_mode,
         )
         return [pair for batch in batches for pair in batch]
 
@@ -122,6 +141,7 @@ def test_commit_runs_typed_extraction_scoring_and_publication() -> None:
         (repository.associations, params, ('CS-422',), 'Course', 'Course')
     ]
     assert scorer.batch_size_calls == [128]
+    assert scorer.progress_mode_calls == ['bar']
     assert repository.publish_calls == [
         ([scorer.pair], ('Course', 'Course'), ('CS-422',), ('commit',), True)
     ]
@@ -140,6 +160,34 @@ def test_eval_never_publishes_pairs() -> None:
     assert repository.publish_calls == []
     assert stats.ranked_pairs == 1
     assert stats.persisted_pairs == 0
+
+# Public Function: Verify line mode reaches every scoring direction while invalid
+# display options fail at construction before any repository or native activity.
+def test_progress_mode_is_validated_and_forwarded_to_every_direction() -> None:
+    repository = FakeRepository()
+    scorer = FakeScorer()
+    operation = RustScoresMatrixOperations(
+        repository    = repository,
+        scorer        = scorer,
+        progress_mode = 'lines',
+    )
+
+    # Both nonempty typed directions inherit the one operation-level progress policy.
+    operation.update_object_pair(
+        EdgeTypePair(from_object_type='Course', to_object_type='Person'),
+        PoweredCosineParams(),
+        pending_sources_by_type = {'Course': ('CS-422',), 'Person': ('P-1',)},
+        actions                 = ('eval',),
+    )
+    assert scorer.progress_mode_calls == ['lines', 'lines']
+
+    # Invalid values never create a usable operation with latent native side effects.
+    with pytest.raises(ValueError, match='progress_mode'):
+        RustScoresMatrixOperations(
+            repository    = repository,
+            scorer        = scorer,
+            progress_mode = 'verbose',
+        )
 
 # Public Function: Verify empty actions skip both source reads and native loading.
 def test_no_actions_do_not_load_or_score_anything() -> None:
@@ -248,3 +296,154 @@ def test_eval_streams_counts_without_retaining_result_batches() -> None:
     assert stats.persisted_pairs == 0
     assert len(batch_references) == 2
     assert all(reference() is None for reference in batch_references)
+
+# Public Function: Build a typed cross-type result whose asymmetric evidence makes
+# accidental endpoint reversal visible in operations-level publication assertions.
+def _typed_cross_pair(reverse: bool = True) -> CoursePairScore:
+    return CoursePairScore(
+        from_object_type  = 'Person' if reverse else 'Course',
+        from_object_id    = 'P-1' if reverse else 'CS-422',
+        to_object_type    = 'Course' if reverse else 'Person',
+        to_object_id      = 'CS-422' if reverse else 'P-1',
+        raw_score         = 2.0,
+        n_shared_concepts = 8,
+        from_norm         = 2.0 if reverse else 5.0,
+        to_norm           = 5.0 if reverse else 2.0,
+        from_weight_sum   = 8.0 if reverse else 10.0,
+        to_weight_sum     = 10.0 if reverse else 8.0,
+        score             = 0.4,
+    )
+
+# Public Function: Verify an empty typed pending snapshot skips catalog reads,
+# corpus extraction, native loading, scoring, persistence, and full-run fallback.
+def test_empty_pending_sources_skip_all_native_work() -> None:
+    operation, repository, scorer = _operation()
+
+    # Only relevant empty endpoint tuples exist; None must not replace them as full.
+    stats = operation.update_object_pair(
+        EdgeTypePair(from_object_type='Course', to_object_type='Person'),
+        PoweredCosineParams(),
+        pending_sources_by_type={'Course': (), 'Person': (), 'Publication': ('D-1',)},
+    )
+
+    # Unrelated pending IDs cannot create work for this pair or trigger any port call.
+    assert stats.input_associations == 0
+    assert repository.load_calls == []
+    assert repository.validate_calls == []
+    assert repository.publish_calls == []
+    assert scorer.calls == []
+
+# Public Function: Verify focused same-type pending IDs retain native source flags
+# and pass the typed snapshot through to lifecycle-aware publication unchanged.
+def test_same_type_pending_sources_select_only_requested_ids() -> None:
+    operation, repository, scorer = _operation()
+    pending = {'Course': ('CS-422', 'CS-423')}
+
+    # Pending mode replaces only the source selector; publication and scoring still run.
+    stats = operation.update_object_pair(
+        EdgeTypePair(from_object_type='Course', to_object_type='Course'),
+        PoweredCosineParams(use_idf=True),
+        pending_sources_by_type=pending,
+    )
+
+    # One orientation validates and scores exactly the two sources, never all courses.
+    assert repository.load_calls == [(('Course', 'Course'), 0.1, ('commit',))]
+    assert repository.validate_calls == [('Course', ('CS-422', 'CS-423'), ('commit',))]
+    assert scorer.calls[0][2:] == (('CS-422', 'CS-423'), 'Course', 'Course')
+    assert repository.publish_calls[0][2] == ('CS-422', 'CS-423')
+    assert repository.pending_publish_calls == [pending]
+    assert stats.ranked_pairs == 1
+
+# Public Function: Verify target-only pending IDs score in reverse but publish one
+# canonical row with swapped endpoint types, IDs, norms, and Jaccard weight evidence.
+def test_cross_target_pending_uses_reverse_sources_and_canonical_evidence() -> None:
+    operation, repository, scorer = _operation()
+    reverse_pair = _typed_cross_pair(reverse=True)
+    scorer.batches_by_orientation[('Person', 'Course')] = [[reverse_pair]]
+    pending = {'Course': (), 'Person': ('P-1',)}
+
+    # Canonical Course sources are empty, so only the reverse Person direction runs.
+    stats = operation.update_object_pair(
+        EdgeTypePair(from_object_type='Course', to_object_type='Person'),
+        PoweredCosineParams(use_idf=True),
+        pending_sources_by_type=pending,
+    )
+
+    # The corpus is loaded once; only Person sources run, with all Courses as targets.
+    assert len(repository.load_calls) == 1
+    assert repository.validate_calls == [('Person', ('P-1',), ('commit',))]
+    assert scorer.calls == [
+        (repository.associations, scorer.calls[0][1], ('P-1',), 'Person', 'Course')
+    ]
+    published = repository.publish_calls[0][0][0]
+    assert (published.from_object_type, published.from_object_id) == ('Course', 'CS-422')
+    assert (published.to_object_type, published.to_object_id) == ('Person', 'P-1')
+    assert (published.from_norm, published.to_norm) == (5.0, 2.0)
+    assert (published.from_weight_sum, published.to_weight_sum) == (10.0, 8.0)
+    assert repository.pending_publish_calls == [pending]
+    assert stats.ranked_pairs == 1
+
+# Public Function: Verify canonicalization does not reverse a fake/native result that
+# already arrived in canonical orientation during a reverse-source scoring direction.
+def test_reverse_direction_keeps_already_canonical_pairs_unchanged() -> None:
+    operation, repository, scorer = _operation()
+    canonical_pair = _typed_cross_pair(reverse=False)
+    scorer.batches_by_orientation[('Person', 'Course')] = [[canonical_pair]]
+    operation.update_object_pair(
+        EdgeTypePair(from_object_type='Course', to_object_type='Person'),
+        PoweredCosineParams(),
+        pending_sources_by_type={'Person': ('P-1',)},
+    )
+
+    # Idempotent canonicalization avoids fabricating a duplicate opposite combination.
+    assert repository.publish_calls[0][0] == [canonical_pair]
+
+# Public Function: Verify both typed directions share one corpus and initial union
+# invalidation, including an empty first direction followed by valid reverse output.
+def test_both_pending_directions_invalidate_union_once_before_fresh_output() -> None:
+    operation, repository, scorer = _operation()
+    pending = {'Course': ('CS-422',), 'Person': ('P-1',)}
+    scorer.batches_by_orientation[('Course', 'Person')] = [[]]
+    scorer.batches_by_orientation[('Person', 'Course')] = [[_typed_cross_pair()]]
+
+    # The empty canonical batch forces lifecycle closure before the reverse fresh batch.
+    stats = operation.update_object_pair(
+        EdgeTypePair(from_object_type='Person', to_object_type='Course'),
+        PoweredCosineParams(use_idf=True),
+        pending_sources_by_type=pending,
+    )
+
+    # Serial calls intentionally prepare native state per orientation, not prepared-once.
+    assert len(repository.load_calls) == 1
+    assert [(call[3], call[4]) for call in scorer.calls] == [
+        ('Course', 'Person'), ('Person', 'Course'),
+    ]
+    assert [call[-1] for call in repository.publish_calls] == [True, False]
+    assert repository.pending_publish_calls == [pending, pending]
+    assert len(repository.publish_calls[0][0]) == 0
+    assert len(repository.publish_calls[1][0]) == 1
+    assert stats.ranked_pairs == 1
+
+# Public Function: Verify bad or deleted typed source IDs fail before corpus loading,
+# preventing validation misses from converting pending work into a full scoring run.
+def test_invalid_pending_source_fails_before_loading_or_scoring() -> None:
+    operation, repository, scorer = _operation()
+    repository.invalid_sources = {'P-deleted'}
+    pending = {'Course': ('CS-422',), 'Person': ('P-deleted',)}
+
+    # Validation checks both typed populations before extraction can begin.
+    with pytest.raises(ValueError, match='P-deleted'):
+        operation.update_object_pair(
+            EdgeTypePair(from_object_type='Course', to_object_type='Person'),
+            PoweredCosineParams(),
+            pending_sources_by_type=pending,
+        )
+
+    # Both validations precede extraction; the bad target type aborts all native work.
+    assert repository.validate_calls == [
+        ('Course', ('CS-422',), ('commit',)),
+        ('Person', ('P-deleted',), ('commit',)),
+    ]
+    assert repository.load_calls == []
+    assert scorer.calls == []
+    assert repository.publish_calls == []
