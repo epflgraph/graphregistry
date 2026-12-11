@@ -6,7 +6,7 @@ identical payloads to both implementations whenever the real module is present.
 """
 from __future__ import annotations
 from math import sqrt
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 import pytest
 from graphregistry.adapters.gateways.gtw_rustobjectsimilarity import PythonReferenceNativeModule, RustCourseSimilarityGateway
 from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, PoweredCosineParams
@@ -206,8 +206,31 @@ def test_missing_native_module_has_an_explicit_capability_error() -> None:
         gateway = RustCourseSimilarityGateway()
 
         # Loading is lazy and fails only when actual scoring is requested.
-        with pytest.raises(RuntimeError, match='maturin develop'):
+        with pytest.raises(RuntimeError, match='maturin develop') as error:
             gateway.score_courses([], PoweredCosineParams(), source_object_ids=())
+    assert 'rust/object_similarity/Cargo.toml' in str(error.value)
+
+# Public Function: Verify preferred-module lookup and legacy binary fallback are lazy.
+def test_native_loader_prefers_new_name_and_falls_back_to_legacy_alias() -> None:
+    native = MagicMock()
+    native.score_objects.return_value = []
+
+    # The legacy import is attempted only if the preferred extension is unavailable.
+    with patch(
+        'graphregistry.adapters.gateways.gtw_rustobjectsimilarity.import_module',
+        side_effect=[ImportError('preferred unavailable'), native],
+    ) as loader:
+        gateway = RustCourseSimilarityGateway()
+        assert gateway.score_courses([], PoweredCosineParams(), source_object_ids=()) == []
+    assert loader.call_args_list == [call('object_similarity_rust'), call('course_similarity_rust')]
+
+    # A working preferred module needs no compatibility import and keeps public output.
+    with patch(
+        'graphregistry.adapters.gateways.gtw_rustobjectsimilarity.import_module', return_value=native,
+    ) as loader:
+        gateway = RustCourseSimilarityGateway()
+        assert gateway.score_courses([], PoweredCosineParams(), source_object_ids=()) == []
+    loader.assert_called_once_with('object_similarity_rust')
 
 # Public Function: Verify validated sources remain in the payload as empty vectors
 # so zero-norm scoring returns a successful empty result rather than an unknown ID.
@@ -336,9 +359,12 @@ def test_progress_mode_is_forwarded_and_validated_before_native_loading() -> Non
 # Public Function: Run optional native/reference parity using the same raw course
 # payload; only this compiled smoke test skips when the extension is unavailable.
 def test_optional_native_extension_matches_reference() -> None:
-    native = pytest.importorskip('course_similarity_rust')
+    native = pytest.importorskip('object_similarity_rust')
     assert callable(native.score_objects)
     assert callable(native.score_courses)
+    assert hasattr(native, 'ObjectScoreBatchIterator')
+    assert hasattr(native, 'SqliteScoreBatchIterator')
+    assert callable(native.prepare_sqlite_score_corpus)
     reference = PythonReferenceNativeModule()
     payload = [
         ('CS-422', [('x', 1.0), ('y', 2.0)]),
@@ -376,7 +402,7 @@ def test_optional_native_extension_matches_reference() -> None:
 # Public Function: Verify the compiled lines path writes eleven plain deciles with
 # one global completed/total counter even when bounded batches finish immediately.
 def test_optional_native_lines_are_ordered_plain_nohup_output(capfd) -> None:
-    native = pytest.importorskip('course_similarity_rust')
+    native = pytest.importorskip('object_similarity_rust')
     payload = [(f'object-{index}', []) for index in range(10)]
 
     # Zero-norm sources fast-forward through every decile without producing pairs;

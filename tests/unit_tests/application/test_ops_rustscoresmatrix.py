@@ -1,6 +1,8 @@
 # graphregistry/tests/unit_tests/application/test_ops_rustscoresmatrix.py
 """Test typed Rust matrix orchestration with in-memory collaborators."""
 from __future__ import annotations
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 import weakref
 import pytest
 from graphregistry.application.operations.ops_rustscoresmatrix import RustScoresMatrixOperations
@@ -22,11 +24,31 @@ class FakeRepository:
         self.publish_calls = []
         self.pending_publish_calls = []
         self.invalid_sources = set()
+        self.export_calls = []
+        self.export_error = None
+        self.disk_corpus = None
+        self.dispose_calls = []
+        self.dispose_error = None
 
     # Public Method: Return the fixed shared snapshot and record the canonical pair.
     def load_object_scores(self, type_pair, min_concept_score, actions=('commit',)):
         self.load_calls.append((type_pair.as_tuple, min_concept_score, actions))
         return self.associations
+
+    # Public Method: Record one bounded disk export and return its immutable fixture
+    # descriptor, or reproduce a producer failure before any scorer can be called.
+    def export_object_scores(self, type_pair, min_concept_score, cache_root, actions=('commit',), fetch_size=5000, requested_sources_by_type=None):
+        self.export_calls.append((type_pair.as_tuple, min_concept_score, cache_root, actions, fetch_size))
+        if self.export_error is not None:
+            raise self.export_error
+        return self.disk_corpus
+
+    # Public Method: Record narrow descriptor disposal or reproduce a cleanup failure
+    # whose warning must not replace a scoring result or earlier processing exception.
+    def dispose_object_scores_corpus(self, corpus):
+        self.dispose_calls.append(corpus)
+        if self.dispose_error is not None:
+            raise self.dispose_error
 
     # Public Method: Accept requested sources and record their actual type scope.
     def validate_object_sources(self, source_object_type, source_object_ids, actions=('commit',)):
@@ -71,6 +93,7 @@ class FakeScorer:
         self.calls = []
         self.batch_size_calls = []
         self.progress_mode_calls = []
+        self.pending_calls = []
         self.batches = None
         self.batches_by_orientation = {}
         self.pair = CoursePairScore(
@@ -87,10 +110,12 @@ class FakeScorer:
     def score_object_batches(
         self, associations, params, source_object_ids, batch_size,
         *, source_object_type='Course', target_object_type='Course', progress_mode='bar',
+        pending_sources_by_type=None,
     ):
         self.calls.append((associations, params, source_object_ids, source_object_type, target_object_type))
         self.batch_size_calls.append(batch_size)
         self.progress_mode_calls.append(progress_mode)
+        self.pending_calls.append(pending_sources_by_type)
         orientation = (source_object_type, target_object_type)
         if orientation in self.batches_by_orientation:
             batches = self.batches_by_orientation[orientation]
@@ -420,6 +445,7 @@ def test_both_pending_directions_invalidate_union_once_before_fresh_output() -> 
     ]
     assert [call[-1] for call in repository.publish_calls] == [True, False]
     assert repository.pending_publish_calls == [pending, pending]
+    assert scorer.pending_calls == [pending, pending]
     assert len(repository.publish_calls[0][0]) == 0
     assert len(repository.publish_calls[1][0]) == 1
     assert stats.ranked_pairs == 1
@@ -447,3 +473,136 @@ def test_invalid_pending_source_fails_before_loading_or_scoring() -> None:
     assert repository.load_calls == []
     assert scorer.calls == []
     assert repository.publish_calls == []
+
+# Public Function: Verify both disk directions reuse one exported descriptor and
+# report its streamed association count instead of attempting to measure a list.
+def test_disk_pair_exports_one_complete_corpus_for_both_directions(tmp_path) -> None:
+    operation, repository, scorer = _operation()
+    operation.execution_backend = 'disk_backed'
+    operation.disk_cache_root = str(tmp_path)
+    repository.disk_corpus = SimpleNamespace(association_count=19)
+    pending = {'Course': ('CS-422',), 'Person': ('P-1',)}
+
+    # Evaluation avoids actual persistence while running both actual scorer fake paths.
+    stats = operation.update_object_pair(
+        EdgeTypePair(from_object_type='Person', to_object_type='Course'),
+        PoweredCosineParams(),
+        actions                 = ('eval',),
+        pending_sources_by_type = pending,
+    )
+
+    # Both directions observe the same descriptor; no list read or persistence occurs.
+    assert repository.load_calls == []
+    assert len(repository.export_calls) == 1
+    assert repository.export_calls[0][2] == str(tmp_path)
+    assert [call[0] for call in scorer.calls] == [repository.disk_corpus, repository.disk_corpus]
+    assert len(scorer.calls) == 2
+    assert stats.input_associations == 19
+    assert stats.persisted_pairs == 0
+
+# Public Function: Verify producer failure reaches the caller before scoring or the
+# initial publication, including its invalidating side effects, can start.
+def test_disk_export_failure_never_scores_or_publishes(tmp_path) -> None:
+    repository = FakeRepository()
+    scorer = FakeScorer()
+    operation = RustScoresMatrixOperations(
+        repository        = repository,
+        scorer            = scorer,
+        execution_backend = 'disk_backed',
+        disk_cache_root   = str(tmp_path),
+    )
+    repository.export_error = RuntimeError('incomplete fixture export')
+
+    # The constructor validates policy up front; this later I/O failure is not hidden.
+    with pytest.raises(RuntimeError, match='incomplete fixture export'):
+        operation.update_course_course(PoweredCosineParams())
+    assert scorer.calls == []
+    assert repository.publish_calls == []
+    assert repository.dispose_calls == []
+
+# Public Function: Verify completed-corpus disposal runs after success or either
+# processing failure while an unfinished export never supplies a disposable descriptor.
+@pytest.mark.parametrize('failure_stage', [None, 'scoring', 'publication'])
+def test_opt_in_cleanup_covers_success_scoring_and_publication(failure_stage, tmp_path) -> None:
+    repository = FakeRepository()
+    scorer = FakeScorer()
+    repository.disk_corpus = SimpleNamespace(association_count=1, manifest_path='run-owned/manifest.json')
+    operation = RustScoresMatrixOperations(
+        repository             = repository,
+        scorer                 = scorer,
+        execution_backend      = 'disk_backed',
+        disk_cache_root        = str(tmp_path),
+        disk_cleanup_completed = True,
+    )
+    actions = ('eval',)
+    if failure_stage == 'scoring':
+        scorer.score_object_batches = MagicMock(side_effect=RuntimeError('scoring failed'))
+    elif failure_stage == 'publication':
+        actions = ('commit',)
+        repository.publish_object_pairs = MagicMock(side_effect=RuntimeError('publication failed'))
+
+    # Success returns normally; processing exceptions propagate only after the same
+    # immutable descriptor has been offered to the repository's narrow disposer once.
+    if failure_stage is None:
+        stats = operation.update_course_course(PoweredCosineParams(), actions=actions)
+        assert stats.ranked_pairs == 1
+    else:
+        with pytest.raises(RuntimeError, match=f'{failure_stage} failed'):
+            operation.update_course_course(PoweredCosineParams(), actions=actions)
+    assert repository.dispose_calls == [repository.disk_corpus]
+
+# Public Function: Verify cleanup never runs by default and a cleanup diagnostic cannot
+# replace a successful result or an earlier scorer exception.
+def test_cleanup_is_default_off_and_disposal_errors_preserve_precedence(tmp_path) -> None:
+    repository = FakeRepository()
+    scorer = FakeScorer()
+    repository.disk_corpus = SimpleNamespace(association_count=1, manifest_path='run-owned/manifest.json')
+    operation = RustScoresMatrixOperations(
+        repository        = repository,
+        scorer            = scorer,
+        execution_backend = 'disk_backed',
+        disk_cache_root   = str(tmp_path),
+    )
+
+    # Default policy executes normal scoring and leaves the complete corpus retained.
+    stats = operation.update_course_course(PoweredCosineParams(), actions=('eval',))
+    assert stats.ranked_pairs == 1
+    assert repository.dispose_calls == []
+
+    # An opted-in disposal failure is logged, but the original successful score result
+    # and all otherwise observable operation statistics remain unchanged.
+    operation.disk_cleanup_completed = True
+    repository.dispose_error = RuntimeError('disposal denied')
+    with patch('graphregistry.application.operations.ops_rustscoresmatrix.sysmsg.warning') as warning:
+        stats = operation.update_course_course(PoweredCosineParams(), actions=('eval',))
+    assert stats.ranked_pairs == 1
+    warning.assert_called_once()
+
+    # Even when disposal also fails, the scorer's original error reaches the caller.
+    scorer.score_object_batches = MagicMock(side_effect=RuntimeError('original scoring failure'))
+    with patch('graphregistry.application.operations.ops_rustscoresmatrix.sysmsg.warning'):
+        with pytest.raises(RuntimeError, match='original scoring failure'):
+            operation.update_course_course(PoweredCosineParams(), actions=('eval',))
+
+# Public Function: Verify direct disk construction cannot omit its artifact root or
+# accept a misspelled engine even when no YAML resolver is involved.
+def test_disk_operation_validates_backend_policy_at_construction(tmp_path) -> None:
+    with pytest.raises(ValueError, match='disk_cache_root'):
+        RustScoresMatrixOperations(
+            repository=FakeRepository(), scorer=FakeScorer(), execution_backend='disk_backed',
+        )
+    with pytest.raises(ValueError, match='execution_backend'):
+        RustScoresMatrixOperations(
+            repository        = FakeRepository(),
+            scorer            = FakeScorer(),
+            execution_backend = 'sqlite',
+            disk_cache_root   = str(tmp_path),
+        )
+    with pytest.raises(ValueError, match='disk_cleanup_completed'):
+        RustScoresMatrixOperations(
+            repository             = FakeRepository(),
+            scorer                 = FakeScorer(),
+            execution_backend      = 'disk_backed',
+            disk_cache_root        = str(tmp_path),
+            disk_cleanup_completed = 'false',
+        )

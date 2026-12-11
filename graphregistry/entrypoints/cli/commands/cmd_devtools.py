@@ -415,6 +415,7 @@ def cmd_devtools_cache_scores_matrix_rust(
     top_n: Annotated[int, typer.Option("--top-n", help="Neighbours per source; 0 keeps all valid pairs.", min=0)] = 50,
     source_batch_size: Annotated[int, typer.Option("--source-batch-size", help="Sources scored and published per batch; smaller values limit result memory but slow execution.", min=1)] = 128,
     progress_mode: Annotated[Literal['bar', 'lines'], typer.Option("--progress-mode", help="Native progress: interactive bar (default) or timestamped nohup-friendly 10% lines.")] = 'bar',
+    execution_backend: Annotated[Literal['in_memory', 'disk_backed'] | None, typer.Option("--execution-backend", help="Corpus engine: YAML default, in_memory, or disk_backed (CLI overrides YAML).")] = None,
     env: Annotated[str, EnvOption()] = DEFAULT_ENV,
     verbose: Annotated[bool, VerboseOption()] = False,
     actions: Annotated[str, typer.Option("--actions", help="Comma-separated actions: print,eval,commit.")] = "print,eval,commit",
@@ -430,6 +431,7 @@ def cmd_devtools_cache_scores_matrix_rust(
         verbose           = verbose,
         source_batch_size = source_batch_size,
         progress_mode     = progress_mode,
+        execution_backend = execution_backend,
     )
     stats = operations.update_object_pair(
         type_pair = EdgeTypePair(

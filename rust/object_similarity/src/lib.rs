@@ -24,22 +24,24 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Instant;
 
+mod sqlite;
+
 /// The Python result keeps the original identifiers alongside the selected
 /// metric's numerator, the complete-vector L2 norms and weight sums, the exact
 /// shared-concept count, and the final similarity.
-type ScoredPair = (String, String, f64, u32, f64, f64, f64, f64, f64);
+pub(crate) type ScoredPair = (String, String, f64, u32, f64, f64, f64, f64, f64);
 
 /// The three alternatives share sparse preparation and candidate generation.
 /// Parsing the metric once keeps string handling outside every scoring loop.
 #[derive(Clone, Copy)]
-enum SimilarityMetric {
+pub(crate) enum SimilarityMetric {
     Cosine,
     WeightedJaccard,
     Tanimoto,
 }
 
 impl SimilarityMetric {
-    fn parse(metric: &str) -> PyResult<Self> {
+    pub(crate) fn parse(metric: &str) -> PyResult<Self> {
         match metric {
             "cosine" => Ok(Self::Cosine),
             "weighted_jaccard" | "weighted-jaccard" => Ok(Self::WeightedJaccard),
@@ -55,13 +57,13 @@ impl SimilarityMetric {
 /// writes real cumulative completion milestones for redirected logs, never guesses
 /// future percentages and never uses terminal redraw control sequences.
 #[derive(Clone, Copy)]
-enum ProgressMode {
+pub(crate) enum ProgressMode {
     Bar,
     Lines,
 }
 
 impl ProgressMode {
-    fn parse(progress_mode: &str) -> PyResult<Self> {
+    pub(crate) fn parse(progress_mode: &str) -> PyResult<Self> {
         match progress_mode {
             "bar" => Ok(Self::Bar),
             "lines" => Ok(Self::Lines),
@@ -293,6 +295,17 @@ fn resolve_sources(
     Ok(sources)
 }
 
+/// Match an actual encoded object type, including its delimiter and length, so
+/// types sharing text fragments cannot enter a native filtered posting stream.
+fn opaque_id_has_type(object_id: &str, object_type: &str) -> bool {
+    let Some((length_text, remainder)) = object_id.split_once(':') else {
+        return false;
+    };
+    length_text.parse::<usize>().ok() == Some(object_type.chars().count())
+        && remainder.starts_with(object_type)
+        && remainder.as_bytes().get(object_type.len()) == Some(&b':')
+}
+
 /// Best-first ordering is total and deterministic: larger similarities come
 /// first, ties use the original target ID in ascending lexical order, and IDs
 /// are unique within a source because duplicate object groups were rejected.
@@ -317,6 +330,7 @@ struct PreparedScoring {
     min_similarity: f64,
     top_n: Option<usize>,
     canonical_pairs_only: bool,
+    target_object_type: Option<String>,
 }
 
 impl PreparedScoring {
@@ -362,6 +376,7 @@ impl PreparedScoring {
             min_similarity,
             top_n,
             canonical_pairs_only: full_mode && top_n.is_none(),
+            target_object_type: None,
         })
     }
 
@@ -398,6 +413,12 @@ impl PreparedScoring {
                         for &(target_index, target_weight) in &self.input.postings[concept_index] {
                             if target_index == source_index
                                 || self.input.objects[target_index].norm == 0.0
+                                || self.target_object_type.as_ref().is_some_and(|target| {
+                                    !opaque_id_has_type(
+                                        &self.input.objects[target_index].id,
+                                        target,
+                                    )
+                                })
                                 || (self.canonical_pairs_only
                                     && source.id >= self.input.objects[target_index].id)
                             {
@@ -555,7 +576,7 @@ fn format_progress_line(
 /// LineProgress serializes both the actual source count and milestone cursor.
 /// A fast worker can cross several deciles before printing, so advancement loops
 /// through every crossed label in order instead of emitting only the newest one.
-struct LineProgress {
+pub(crate) struct LineProgress {
     total: u64,
     completed: u64,
     next_milestone: u64,
@@ -627,7 +648,7 @@ impl LineProgress {
 /// Advance one actual source through exactly one selected reporter. Bar updates
 /// keep their atomic Indicatif position and cumulative mean ETA; line updates hold
 /// the mutex through output so parallel workers cannot reorder or repeat deciles.
-fn increment_progress(
+pub(crate) fn increment_progress(
     progress: Option<&ProgressBar>,
     line_progress: Option<&Mutex<LineProgress>>,
     source_total: usize,
@@ -667,7 +688,10 @@ fn source_total(source_count: usize) -> PyResult<u64> {
 
 /// Construct the default global Indicatif reporter for an entire source selection.
 /// Batch iterators retain it across calls, so positions never restart at zero.
-fn make_progress(source_count: usize, progress_label: &str) -> PyResult<Option<ProgressBar>> {
+pub(crate) fn make_progress(
+    source_count: usize,
+    progress_label: &str,
+) -> PyResult<Option<ProgressBar>> {
     if source_count == 0 {
         return Ok(None);
     }
@@ -684,7 +708,7 @@ fn make_progress(source_count: usize, progress_label: &str) -> PyResult<Option<P
 
 /// Construct the nohup-friendly reporter and immediately expose genuine zero work.
 /// Empty selections remain completely silent because there is no total to report.
-fn make_line_progress(
+pub(crate) fn make_line_progress(
     source_count: usize,
     progress_label: &str,
 ) -> PyResult<Option<Mutex<LineProgress>>> {
@@ -758,7 +782,7 @@ impl ObjectScoreBatchIterator {
 impl ObjectScoreBatchIterator {
     /// Prepare opaque vectors once and configure incremental source-batch scoring.
     #[new]
-    #[pyo3(signature = (objects, source_ids=None, alpha=1.0, min_shared_concepts=1, min_similarity=0.0, top_n=None, metric="cosine", use_idf=false, progress_label="objects", batch_size=128, progress_mode="bar"))]
+    #[pyo3(signature = (objects, source_ids=None, alpha=1.0, min_shared_concepts=1, min_similarity=0.0, top_n=None, metric="cosine", use_idf=false, progress_label="objects", batch_size=128, progress_mode="bar", target_object_type=None))]
     fn new(
         objects: Vec<(String, Vec<(String, f64)>)>,
         source_ids: Option<Vec<String>>,
@@ -771,6 +795,7 @@ impl ObjectScoreBatchIterator {
         progress_label: &str,
         batch_size: usize,
         progress_mode: &str,
+        target_object_type: Option<&str>,
     ) -> PyResult<Self> {
         let progress_mode = ProgressMode::parse(progress_mode)?;
         if batch_size == 0 {
@@ -778,7 +803,7 @@ impl ObjectScoreBatchIterator {
                 "batch_size must be greater than zero",
             ));
         }
-        let scoring = PreparedScoring::new(
+        let mut scoring = PreparedScoring::new(
             objects,
             source_ids,
             alpha,
@@ -788,6 +813,7 @@ impl ObjectScoreBatchIterator {
             metric,
             use_idf,
         )?;
+        scoring.target_object_type = target_object_type.map(str::to_string);
         let (progress, line_progress) = match progress_mode {
             ProgressMode::Bar => (make_progress(scoring.sources.len(), progress_label)?, None),
             ProgressMode::Lines => (
@@ -892,10 +918,12 @@ fn score_courses_compat(
 /// Register both materializing functions and the reusable prepared-index iterator.
 /// The former course-named function remains a compatibility alias for old callers.
 #[pymodule]
-fn course_similarity_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn object_similarity_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(score_objects, m)?)?;
     m.add_function(wrap_pyfunction!(score_courses_compat, m)?)?;
     m.add_class::<ObjectScoreBatchIterator>()?;
+    m.add_class::<sqlite::SqliteScoreBatchIterator>()?;
+    m.add_function(wrap_pyfunction!(sqlite::prepare_sqlite_score_corpus, m)?)?;
     Ok(())
 }
 
@@ -1326,6 +1354,7 @@ mod tests {
             "objects",
             2,
             "bar",
+            None,
         )
         .unwrap();
 
@@ -1363,6 +1392,7 @@ mod tests {
             "objects",
             2,
             "bar",
+            None,
         )
         .unwrap();
 
@@ -1395,6 +1425,7 @@ mod tests {
             "objects",
             1,
             "bar",
+            None,
         )
         .unwrap();
 
@@ -1474,6 +1505,7 @@ mod tests {
             "objects",
             1,
             "lines",
+            None,
         )
         .unwrap();
 
@@ -1520,6 +1552,7 @@ mod tests {
             "objects",
             128,
             "tty",
+            None,
         ) {
             Err(error) => error,
             Ok(_) => panic!("an unknown progress mode must fail"),
@@ -1558,6 +1591,7 @@ mod tests {
             "objects",
             100,
             "bar",
+            None,
         )
         .unwrap();
 
@@ -1577,6 +1611,7 @@ mod tests {
             "objects",
             128,
             "bar",
+            None,
         )
         .unwrap();
         assert!(empty.next_rows().is_none());
@@ -1595,6 +1630,7 @@ mod tests {
             "objects",
             128,
             "bar",
+            None,
         )
         .unwrap();
         assert_eq!(zero_norm.next_rows(), Some(Vec::new()));
@@ -1615,6 +1651,7 @@ mod tests {
             "objects",
             0,
             "bar",
+            None,
         ) {
             Err(error) => error,
             Ok(_) => panic!("a zero source batch cannot make progress"),
@@ -1623,6 +1660,39 @@ mod tests {
         assert!(error
             .to_string()
             .contains("batch_size must be greater than zero"));
+    }
+
+    #[test]
+    fn native_iterator_filters_exact_target_type_before_top_n() {
+        let objects = vec![
+            object("6:Person:P", &[("x", 1.0)]),
+            object("6:Person:Q", &[("x", 100.0)]),
+            object("1:C:X", &[("x", 100.0)]),
+            object("6:Course:C", &[("x", 0.0001)]),
+            object("11:CourseExtra:X", &[("x", 100.0)]),
+        ];
+        let mut iterator = ObjectScoreBatchIterator::new(
+            objects,
+            Some(vec!["6:Person:P".to_string()]),
+            1.0,
+            1,
+            0.0,
+            Some(1),
+            "cosine",
+            false,
+            "objects",
+            1,
+            "bar",
+            Some("Course"),
+        )
+        .unwrap();
+
+        let rows = iterator.next_rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "6:Course:C");
+        assert!(iterator.next_rows().is_none());
+        assert!(opaque_id_has_type("6:Course:C", "Course"));
+        assert!(!opaque_id_has_type("11:CourseExtra:X", "Course"));
     }
 
     /// Verify ETA uses elapsed completed work, including realistic large progress.

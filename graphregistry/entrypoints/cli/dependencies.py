@@ -8,7 +8,8 @@ have to repeat that knowledge.
 """
 from __future__ import annotations
 from typing import Callable
-from graphregistry.application.ports.repositories.prt_databaseclient import DatabaseClient
+from loguru import logger as sysmsg
+from graphregistry.adapters.gateways.gtw_configuredobjectsimilarity import ConfiguredObjectSimilarityGateway, RustDiskObjectSimilarityGateway
 from graphregistry.adapters.gateways.genai.gtw_lectureenrich import GenAILectureEnrichmentGateway
 from graphregistry.adapters.gateways.genai.gtw_conceptdet_cache import CachedConceptDetectionGateway
 from graphregistry.adapters.gateways.graphai.gtw_conceptdet import GraphAIConceptDetectionGateway
@@ -47,9 +48,11 @@ from graphregistry.application.ports.repositories.prt_indexdocs import IndexDocR
 from graphregistry.application.ports.repositories.prt_pageprofile import PageProfileRepository
 from graphregistry.application.ports.repositories.prt_scoresmatrix import ScoresMatrixRepository
 from graphregistry.application.ports.repositories.prt_searchindexexport import SearchIndexExportRepository
+from graphregistry.application.ports.repositories.prt_databaseclient import DatabaseClient
 from graphregistry.application.ports.repositories.prt_typeflags import TypeFlagsRepository
 from graphregistry.application.ports.unit_of_work import UnitOfWork
 from graphregistry.common.config import GlobalConfig, IndexConfig, ScoresConfig
+from graphregistry.common.scoring_backend import resolve_scoring_execution
 from graphregistry.domain.models.pipeline.mdl_policies import ProcessingScope
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
 from graphregistry.entrypoints.cli.context import CLIContext
@@ -111,13 +114,35 @@ def build_scoresmatrix_repository(*, db: DatabaseClient, global_config: GlobalCo
 # Public Method: Build the isolated native object-type-pair operation with the
 # configured matrix-domain mapping. The opt-in Rust command preserves every
 # legacy score-matrix caller and lazily importing the extension on actual scoring.
-def build_rust_scoresmatrix_operations(*, db: DatabaseClient, global_config: GlobalConfig, scores_config: ScoresConfig, engine_name: str = "coresrv", verbose: bool = False, source_batch_size: int = 128, progress_mode: str = "bar") -> RustScoresMatrixOperations:
+def build_rust_scoresmatrix_operations(
+    *,
+    db: DatabaseClient,
+    global_config: GlobalConfig,
+    scores_config: ScoresConfig,
+    engine_name: str = "coresrv",
+    verbose: bool = False,
+    source_batch_size: int = 128,
+    progress_mode: str = "bar",
+    execution_backend: str | None = None,
+) -> RustScoresMatrixOperations:
+    # Resolve and validate immutable execution policy before constructing any
+    # repository or allowing an update call to load its corpus.
+    execution = resolve_scoring_execution(global_config, execution_backend)
+    sysmsg.info(f'Rust semantic scoring execution backend: {execution.backend}')
     schema_resolver = build_schema_resolver(engine_name=engine_name, global_config=global_config)
+    scorer = ConfiguredObjectSimilarityGateway(
+        backend       = execution.backend,
+        memory_scorer = RustCourseSimilarityGateway(),
+        disk_scorer   = RustDiskObjectSimilarityGateway(),
+    )
     return RustScoresMatrixOperations(
-        repository        = MySQLRustScoresMatrixRepository(db=db, schema_resolver=schema_resolver, scores_config=scores_config, verbose=verbose),
-        scorer            = RustCourseSimilarityGateway(),
-        source_batch_size = source_batch_size,
-        progress_mode     = progress_mode,
+        repository             = MySQLRustScoresMatrixRepository(db=db, schema_resolver=schema_resolver, scores_config=scores_config, verbose=verbose),
+        scorer                 = scorer,
+        source_batch_size      = source_batch_size,
+        progress_mode          = progress_mode,
+        execution_backend      = execution.backend,
+        disk_cache_root        = str(execution.cache_root) if execution.cache_root is not None else None,
+        disk_cleanup_completed = execution.cleanup_completed,
     )
 
 # Public Method: Build the index patch operation wired to the CLI database

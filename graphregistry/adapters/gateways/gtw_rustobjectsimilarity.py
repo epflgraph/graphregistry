@@ -1,10 +1,10 @@
 # graphregistry/adapters/gateways/gtw_rustobjectsimilarity.py
-# Adapt the optional course_similarity_rust native module to the application
-# scoring port. This boundary namespaces and groups typed domain rows, streams
-# prepared-index batches as typed results, and never substitutes Python output.
+# Adapt the object_similarity_rust native module (or its legacy binary alias) to
+# the application scoring port. This boundary namespaces typed rows and streams
+# natively filtered prepared-index batches without substituting Python output.
 from __future__ import annotations
 from collections import defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from importlib import import_module
 from math import log, sqrt
 from typing import Any
@@ -13,10 +13,9 @@ from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, 
 # Native scores use one fixed tuple layout for both materialized and batched calls.
 NativeScoreRow = tuple[str, str, float, int, float, float, float, float, float]
 
-# Grouping, typed filtering, and tuple conversion stay in Python while indexing,
-# sparse accumulation, normalization, and candidate ranking belong to the extension.
-# Cross-type requests apply their final target-only top-N limit after native ranking.
-# Batch size limits result/native-conversion peaks, not the complete prepared index.
+# Grouping and typed tuple conversion stay in Python while indexing, sparse
+# accumulation, target-type filtering, normalization, and native top-N ranking stay
+# in the extension. Batch size bounds result conversion, not the prepared index.
 #==================#
 # Class Definition #
 #==================#
@@ -33,14 +32,17 @@ class RustCourseSimilarityGateway:
     @staticmethod
     def _load_native_module() -> Any:
         try:
-            return import_module("course_similarity_rust")
-        except ImportError as exc:
-            raise RuntimeError(
-                "The course_similarity_rust extension is not installed. Build it with "
-                "`maturin develop --release --features extension-module "
-                "--manifest-path rust/course_similarity/Cargo.toml` "
-                "in a Rust-enabled Python environment."
-            ) from exc
+            return import_module("object_similarity_rust")
+        except ImportError as preferred_error:
+            try:
+                return import_module("course_similarity_rust")
+            except ImportError as legacy_error:
+                raise RuntimeError(
+                    "The object_similarity_rust extension is not installed. Build it with "
+                    "`maturin develop --release --features extension-module "
+                    "--manifest-path rust/object_similarity/Cargo.toml` "
+                    "in a Rust-enabled Python environment."
+                ) from legacy_error
 
     # Internal Method: Encode one typed object ID as an opaque native string.
     # Prefixing the type length makes every (type, ID) pair uniquely reversible,
@@ -59,6 +61,7 @@ class RustCourseSimilarityGateway:
         source_object_ids: tuple[str, ...] | None,
         source_object_type: str = 'Course',
         target_object_type: str = 'Course',
+        pending_sources_by_type: Mapping[str, tuple[str, ...]] | None = None,
     ) -> tuple[
         list[tuple[str, list[tuple[str, float]]]],
         list[str],
@@ -78,6 +81,16 @@ class RustCourseSimilarityGateway:
                     f"{association.object_id}/{association.concept_id}"
                 )
             grouped[object_key][association.concept_id] = association.score
+
+        # Pending runs inject the union of both typed source populations before native
+        # IDF preparation. Only the current direction below becomes a scored source;
+        # valid empty opposite-direction IDs still contribute exactly one object to N.
+        if pending_sources_by_type is not None:
+            for object_type, object_ids in pending_sources_by_type.items():
+                if object_type not in included_object_types:
+                    continue
+                for object_id in object_ids:
+                    grouped.setdefault((object_type, object_id), {})
 
         # Resolve explicit IDs only in the requested source type, including valid
         # empty sources that native zero-norm handling must turn into no pairs.
@@ -108,31 +121,6 @@ class RustCourseSimilarityGateway:
                 for source_object_id in source_object_ids
             ]
         return payload, native_source_ids, native_object_keys
-
-    # Internal Method: Filter each native source ranking to requested cross-type
-    # targets before applying its top-N limit. Iterating supplied source IDs keeps
-    # deterministic native source order without allowing other types to take slots.
-    @staticmethod
-    def _cross_type_rows(
-        rows: list[NativeScoreRow],
-        native_source_ids: list[str],
-        native_object_keys: dict[str, tuple[str, str]],
-        source_object_type: str,
-        target_object_type: str,
-        top_n: int | None,
-    ) -> list[NativeScoreRow]:
-        # Retain only canonical source-to-target candidates, grouped solely within
-        # the current native result scope so later batches cannot consume this top-N.
-        candidates_by_source = defaultdict(list)
-        for row in rows:
-            if (native_object_keys[row[0]][0] == source_object_type
-                    and native_object_keys[row[1]][0] == target_object_type):
-                candidates_by_source[row[0]].append(row)
-        return [
-            row
-            for native_source_id in native_source_ids
-            for row in candidates_by_source[native_source_id][:top_n]
-        ]
 
     # Internal Method: Restore both typed endpoint keys while preserving native
     # ordering and all numeric evidence in newly constructed domain result rows.
@@ -179,6 +167,25 @@ class RustCourseSimilarityGateway:
         # The interactive bar remains the default; lines emit only cumulative deciles.
         if progress_mode not in ('bar', 'lines'):
             raise ValueError("progress_mode must be either 'bar' or 'lines'")
+
+        # Cross-type materialization shares the same native target-filtered iterator as
+        # bounded calls, so no unrequested-type ranking is built and discarded in Python.
+        if source_object_type != target_object_type:
+            return [
+                pair
+                for batch in self.score_object_batches(
+                    associations,
+                    params,
+                    source_object_ids,
+                    128,
+                    source_object_type = source_object_type,
+                    target_object_type = target_object_type,
+                    progress_mode      = progress_mode,
+                )
+                for pair in batch
+            ]
+
+        # Same-type legacy calls retain their original direct native materialization.
         if self._module is None:
             self._module = self._module_loader()
         payload, native_source_ids, native_object_keys = self._payload(
@@ -188,15 +195,10 @@ class RustCourseSimilarityGateway:
             target_object_type = target_object_type,
         )
 
-        # Preserve native lexical deduplication for same-type full unbounded scoring.
-        # Cross-type full scoring passes directed sources explicitly, preventing
-        # namespaced lexical order from discarding valid source-to-target candidates.
-        native_source_selection = (
-            None
-            if source_object_ids is None and source_object_type == target_object_type
-            else native_source_ids
-        )
-        native_top_n = params.top_n if source_object_type == target_object_type else None
+        # Preserve native lexical deduplication only for same-type full unbounded
+        # scoring; explicit same-type sources retain directed nearest-neighbor output.
+        native_source_selection = None if source_object_ids is None else native_source_ids
+        native_top_n = params.top_n
         rows = self._module.score_objects(
             payload,
             native_source_selection,
@@ -210,20 +212,8 @@ class RustCourseSimilarityGateway:
             progress_mode       = progress_mode,
         )
 
-        # Native candidates include every vector needed for source calculations. For
-        # cross-type requests, discard other endpoint populations before applying
-        # top-N in Python so same-type candidates cannot consume target-type slots.
-        if source_object_type != target_object_type:
-            rows = self._cross_type_rows(
-                rows,
-                native_source_ids,
-                native_object_keys,
-                source_object_type,
-                target_object_type,
-                params.top_n,
-            )
-
-        # Restore only the materialized legacy result through the shared converter.
+        # Restore only the materialized same-type legacy result through the converter.
+        # Cross-type calls returned through the natively filtered iterator above.
         return self._domain_pairs(rows, native_object_keys)
 
     # Public Method: Prepare one native index and yield converted results for at most
@@ -239,6 +229,7 @@ class RustCourseSimilarityGateway:
         source_object_type: str = 'Course',
         target_object_type: str = 'Course',
         progress_mode: str = 'bar',
+        pending_sources_by_type: Mapping[str, tuple[str, ...]] | None = None,
     ) -> Iterator[list[CoursePairScore]]:
         # Reject invalid iteration policy before importing native code or preparing
         # vectors. The default is the interactive bar; lines provide plain nohup logs.
@@ -251,11 +242,12 @@ class RustCourseSimilarityGateway:
         payload, native_source_ids, native_object_keys = self._payload(
             associations,
             source_object_ids,
-            source_object_type = source_object_type,
-            target_object_type = target_object_type,
+            source_object_type      = source_object_type,
+            target_object_type      = target_object_type,
+            pending_sources_by_type = pending_sources_by_type,
         )
 
-        # Match legacy source selection and cross-type native ranking exactly. The
+        # Match legacy same-type selection and natively filtered cross-type ranking. The
         # native object is constructed once, so payload grouping and IDF/index
         # preparation cannot be repeated by subsequent calls to its __next__ method.
         native_source_selection = (
@@ -263,7 +255,7 @@ class RustCourseSimilarityGateway:
             if source_object_ids is None and source_object_type == target_object_type
             else native_source_ids
         )
-        native_top_n = params.top_n if source_object_type == target_object_type else None
+        native_top_n = params.top_n
         # Construct the target index once. Bar mode delegates interactive display to
         # Indicatif, while line mode starts its one global 0% milestone immediately.
         batches = self._module.ObjectScoreBatchIterator(
@@ -278,31 +270,18 @@ class RustCourseSimilarityGateway:
             use_idf             = params.use_idf,
             batch_size          = batch_size,
             progress_mode       = progress_mode,
+            target_object_type  = target_object_type if source_object_type != target_object_type else None,
         )
         # The native iterator now owns its prepared vectors and postings, so retaining
         # the duplicated Python payload for the rest of the run would waste corpus RAM.
         del payload
 
-        # Native resolves repeated source IDs to their first occurrence. Tracking that
-        # ordered selection lets cross-type top-N use only this batch's source slices,
-        # even when a batch has no pairs and therefore carries no source IDs in rows.
-        native_batch_sources = list(dict.fromkeys(native_source_ids))
-        source_offset = 0
+        # Native resolves repeated source IDs once and applies target filtering/top-N
+        # before returning each bounded batch. No rejected-type rows reach Python.
         while True:
             rows = batches.__next__()
             if rows is None:
                 break
-            if source_object_type != target_object_type:
-                batch_sources = native_batch_sources[source_offset:source_offset + batch_size]
-                source_offset += len(batch_sources)
-                rows = self._cross_type_rows(
-                    rows,
-                    batch_sources,
-                    native_object_keys,
-                    source_object_type,
-                    target_object_type,
-                    params.top_n,
-                )
             # Convert just this source batch and release its raw native tuples before
             # the consumer persists Pydantic rows, avoiding a second retained result list.
             pairs = self._domain_pairs(rows, native_object_keys)
@@ -334,6 +313,7 @@ class PythonReferenceBatchIterator:
         progress_label: str = 'objects',
         batch_size: int = 128,
         progress_mode: str = 'bar',
+        target_object_type: str | None = None,
     ) -> None:
         # Match native argument validation even though this arithmetic reference does
         # not draw progress itself. A nonpositive batch would strand the source cursor.
@@ -363,6 +343,7 @@ class PythonReferenceBatchIterator:
             use_idf,
             progress_label,
             progress_mode,
+            target_object_type,
         )
 
     # Public Method: Return rows only for the next source slice, preserving empty
@@ -398,6 +379,7 @@ class PythonReferenceNativeModule:
         use_idf: bool = False,
         progress_label: str = 'objects',
         progress_mode: str = 'bar',
+        target_object_type: str | None = None,
     ) -> list[tuple[str, str, float, int, float, float, float, float, float]]:
         # Display metadata is irrelevant to this explicit arithmetic reference, but
         # its accepted values remain aligned with the native calling contract.
@@ -435,11 +417,18 @@ class PythonReferenceNativeModule:
         if unknown:
             raise ValueError(f"Unknown source object IDs: {sorted(unknown)}")
         full_unbounded = source_ids is None and top_n is None
+        target_prefix = (
+            f'{len(target_object_type)}:{target_object_type}:'
+            if target_object_type is not None
+            else None
+        )
         results = []
         for from_id in selected:
             candidates = []
             for to_id in vectors:
                 if from_id == to_id or norms[from_id] == 0 or norms[to_id] == 0:
+                    continue
+                if target_prefix is not None and not to_id.startswith(target_prefix):
                     continue
                 if full_unbounded and from_id >= to_id:
                     continue

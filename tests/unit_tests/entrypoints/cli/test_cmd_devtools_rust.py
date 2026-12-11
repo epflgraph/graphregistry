@@ -130,3 +130,33 @@ def test_rust_command_rejects_invalid_progress_mode(mock_builder) -> None:
     assert 'bar' in result.output
     assert 'lines' in result.output
     mock_builder.assert_not_called()
+
+# Public Function: Verify the explicit execution override reaches dependency wiring
+# unchanged so CLI > YAML precedence is resolved once, before any corpus extraction.
+@patch('graphregistry.entrypoints.cli.commands.cmd_devtools.build_rust_scoresmatrix_operations')
+def test_rust_command_forwards_execution_backend_override(mock_builder) -> None:
+    mock_builder.return_value.update_object_pair.return_value = RustScoresMatrixStats()
+
+    # Direct invocation avoids a real database client while exercising the new option.
+    cmd_devtools_cache_scores_matrix_rust(
+        MagicMock(), execution_backend='disk_backed', actions='eval', progress_mode='lines',
+    )
+
+    # The builder receives both the backend override and established progress policy.
+    assert mock_builder.call_args.kwargs['execution_backend'] == 'disk_backed'
+    assert mock_builder.call_args.kwargs['progress_mode'] == 'lines'
+
+# Public Function: Verify Typer accepts only the exact backend names before construction.
+@patch('graphregistry.entrypoints.cli.commands.cmd_devtools.build_rust_scoresmatrix_operations')
+def test_rust_command_rejects_invalid_execution_backend(mock_builder) -> None:
+    app = typer.Typer()
+    app.command(name='cache-scores-matrix-rust')(cmd_devtools_cache_scores_matrix_rust)
+
+    # The standalone parser rejects unknown spellings without loading repository code.
+    result = CliRunner().invoke(
+        app, ['cache-scores-matrix-rust', '--execution-backend', 'sqlite'],
+    )
+    assert result.exit_code == 2
+    assert 'in_memory' in result.output
+    assert 'disk_backed' in result.output
+    mock_builder.assert_not_called()

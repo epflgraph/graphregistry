@@ -3,8 +3,11 @@
 # and transactional lifecycle SQL using in-memory database and configuration fakes.
 # The schema assertions keep every native table isolated from legacy matrix writes.
 from __future__ import annotations
+from hashlib import sha256
 from pathlib import Path
+import json
 import pytest
+import sqlite3
 from graphregistry.adapters.persistence.mysql.repositories.rpo_rustscoresmatrix import (
     AS_RUST_TABLE,
     EDUCATION_AS_RUST_TABLE,
@@ -16,7 +19,7 @@ from graphregistry.adapters.persistence.mysql.repositories.rpo_rustscoresmatrix 
     RESEARCH_GBC_RUST_TABLE,
     MySQLRustScoresMatrixRepository,
 )
-from graphregistry.domain.models.pipeline.mdl_scores import CoursePairScore
+from graphregistry.domain.models.pipeline.mdl_scores import CoursePairScore, DiskScoreCorpus
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
 
 # Capture transactional statements and their literal parameter dictionaries while
@@ -69,11 +72,25 @@ class FakeGraphDB:
         self.read_calls = []
         self.engine_calls = []
         self.query_results = [('Course', 'CS-422', 'x', 0.8)]
+        self.stream_calls = []
+        self.stream_error = None
 
     # Public Method: Record each parameterized query and return its configured rows.
     def execute_query(self, **kwargs):
         self.read_calls.append(kwargs)
         return self.query_results
+
+    # Public Method: Record the bounded streaming call and emit one JSON object per
+    # line into the caller-owned fixture path, including a numeric source identifier.
+    def execute_query_stream_to_file(self, **kwargs):
+        self.stream_calls.append(kwargs)
+        if self.stream_error is not None:
+            raise self.stream_error
+        Path(kwargs['output_file']).write_text(
+            '{"object_type":"Course","object_id":422,"concept_id":"x","score":0.8}\n'
+            '{"object_type":"Course","object_id":"CS-423","concept_id":"y","score":0.6}\n',
+            encoding='utf-8',
+        )
 
     # Public Method: Record the requested engine name before returning its fake.
     def get_engine(self, engine_name):
@@ -157,6 +174,63 @@ def _pair(
 def _types(from_type, to_type):
     return EdgeTypePair(from_object_type=from_type, to_object_type=to_type)
 
+# Public Function: Build one small complete run with canonical manifest and SQLite
+# metadata. All writes stay inside pytest's temporary directory and require no native
+# extension or external service; object and association counts match the ready metadata.
+def _ready_corpus(tmp_path, name='run-owned'):
+    run = tmp_path / name
+    run.mkdir()
+    payload = b'{"object_type":"Course","object_id":"A","concept_id":"x","score":1}\n'
+    (run / 'associations.jsonl').write_bytes(payload)
+    digest = sha256(payload).hexdigest()
+    manifest = {
+        'schema_version'    : 1,
+        'state'             : 'complete',
+        'snapshot_id'       : name,
+        'association_count' : 1,
+        'object_types'      : ['Course'],
+        'requested_objects' : [],
+        'min_concept_score' : 0.1,
+        'file'              : 'associations.jsonl',
+        'content_sha256'    : digest,
+    }
+    (run / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+    connection = sqlite3.connect(run / 'scores.sqlite3')
+    try:
+        connection.executescript('''
+            CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE objects(object_idx INTEGER PRIMARY KEY);
+            CREATE TABLE concept_weights(object_idx INTEGER PRIMARY KEY);
+            INSERT INTO objects VALUES (1);
+            INSERT INTO concept_weights VALUES (1);
+        ''')
+        connection.executemany(
+            'INSERT INTO metadata VALUES (?, ?)',
+            [
+                ('schema_version', '1'),
+                ('state', 'ready'),
+                ('snapshot_id', name),
+                ('object_types', '["Course"]'),
+                ('requested_objects', '[]'),
+                ('content_sha256', digest),
+                ('association_count', '1'),
+                ('object_count', '1'),
+            ],
+        )
+        connection.commit()
+    finally:
+        connection.close()
+    return DiskScoreCorpus(
+        file_path         = str(run / 'associations.jsonl'),
+        index_path        = str(run / 'scores.sqlite3'),
+        manifest_path     = str(run / 'manifest.json'),
+        snapshot_id       = name,
+        content_sha256    = digest,
+        association_count = 1,
+        object_types      = ('Course',),
+        min_concept_score = 0.1,
+    )
+
 # Public Function: Verify Course extraction filters active rows through named binds and
 # retains complete typed candidates without legacy to_process restrictions.
 def test_load_course_scores_uses_complete_active_course_vectors() -> None:
@@ -200,6 +274,137 @@ def test_load_object_scores_binds_canonical_unique_types() -> None:
     assert call['params']['object_type_1'] == 'Publication'
     assert call['params']['min_concept_score'] == pytest.approx(0.25)
     assert [(row.object_type, row.object_id) for row in rows] == [('Person', 'P-1'), ('Publication', 'D-1')]
+
+# Public Function: Verify disk extraction uses GraphDB's JSONL streaming port with
+# the same active predicates and never materializes full rows through execute_query.
+def test_export_object_scores_streams_complete_snapshot_and_manifest(tmp_path) -> None:
+    repository, db, _resolver = _repository()
+    unrelated = tmp_path / 'keep'
+    unrelated.mkdir()
+    marker = unrelated / 'marker.txt'
+    marker.write_text('untouched', encoding='utf-8')
+
+    # Export two fresh fixture snapshots to prove unique, non-destructive run folders.
+    first = repository.export_object_scores(
+        _types('Course', 'Course'), 0.25,
+        actions                   = ('eval',),
+        cache_root                = tmp_path,
+        fetch_size                = 4096,
+        requested_sources_by_type = {'Course': ('empty-source',)},
+    )
+    second = repository.export_object_scores(
+        _types('Course', 'Course'), 0.25, tmp_path, actions=('eval',), fetch_size=4096,
+    )
+
+    # Every stream call carries explicit routing, binds, fetch bound, and output file.
+    assert db.read_calls == []
+    assert len(db.stream_calls) == 2
+    call = db.stream_calls[0]
+    assert call['engine_name'] == 'coresrv'
+    assert call['schema_name'] == 'graph_cache'
+    assert call['params'] == {'object_type_0': 'Course', 'min_concept_score': 0.25}
+    assert call['fetch_size'] == 4096
+    assert 'deleted = 0' in call['query']
+    assert 'score >= :min_concept_score' in call['query']
+    assert 'ORDER BY' not in call['query']
+    assert first.association_count == 2
+    assert first.file_path != second.file_path
+    assert first.snapshot_id != second.snapshot_id
+    assert not Path(first.index_path).exists()
+    assert marker.read_text(encoding='utf-8') == 'untouched'
+
+    # The complete manifest binds the exported byte digest and extraction expression.
+    manifest = json.loads(Path(first.manifest_path).read_text(encoding='utf-8'))
+    assert manifest['state'] == 'complete'
+    assert manifest['association_count'] == 2
+    assert manifest['object_types'] == ['Course']
+    assert manifest['requested_objects'] == [['Course', 'empty-source']]
+    assert manifest['min_concept_score'] == 0.25
+    assert manifest['content_sha256'] == first.content_sha256
+
+# Public Function: Verify a failed stream never produces a descriptor or mutates an
+# unrelated cache directory, leaving no ready index that orchestration could score.
+def test_export_failure_does_not_create_ready_corpus(tmp_path) -> None:
+    repository, db, _resolver = _repository()
+    db.stream_error = RuntimeError('fixture stream interrupted')
+    unrelated = tmp_path / 'unrelated.sqlite3'
+    unrelated.write_text('preserve', encoding='utf-8')
+
+    # The fake fails before emitting any rows, while the own incomplete run may remain.
+    with pytest.raises(RuntimeError, match='stream interrupted'):
+        repository.export_object_scores(_types('Course', 'Course'), 0.25, tmp_path)
+
+    # Only streaming is attempted; every unrelated file survives and no ready corpus exists.
+    assert db.read_calls == []
+    assert unrelated.read_text(encoding='utf-8') == 'preserve'
+    assert list(tmp_path.glob('run-*/associations.jsonl')) == []
+    assert list(tmp_path.glob('run-*/scores.sqlite3')) == []
+    assert list(tmp_path.glob('run-*/manifest.json')) == []
+
+# Public Function: Verify explicit opt-in disposal removes only the verified run child
+# and preserves unrelated streams, runs, and directories under the same cache root.
+def test_dispose_object_scores_corpus_deletes_only_verified_run(tmp_path) -> None:
+    repository, _db, _resolver = _repository()
+    corpus = _ready_corpus(tmp_path)
+    retained_run = tmp_path / 'run-retained'
+    retained_run.mkdir()
+    retained_marker = retained_run / 'marker.txt'
+    retained_marker.write_text('preserve', encoding='utf-8')
+    underscore_stream = tmp_path / '_ordinary_stream'
+    underscore_stream.write_text('preserve stream', encoding='utf-8')
+    unrelated_snapshot = tmp_path / 'snapshot-retained'
+    unrelated_snapshot.mkdir()
+
+    # Policy-specific ready indexes use the same digest/alpha/IDF naming contract as
+    # production and are validated before their enclosing run becomes disposable.
+    policy_index = tmp_path / 'run-owned' / (
+        f'scores-{corpus.content_sha256[:16]}-3ff0000000000000-0.sqlite3'
+    )
+    Path(corpus.index_path).rename(policy_index)
+    assert policy_index.is_file()
+    repository.dispose_object_scores_corpus(corpus)
+
+    # Only the descriptor's exact run can disappear; no general cache cleanup occurs.
+    assert not (tmp_path / 'run-owned').exists()
+    assert retained_marker.read_text(encoding='utf-8') == 'preserve'
+    assert underscore_stream.read_text(encoding='utf-8') == 'preserve stream'
+    assert unrelated_snapshot.is_dir()
+
+# Public Function: Verify disposal refuses malformed ownership or incomplete artifacts
+# without widening deletion to a cache parent, foreign run, or symlink target.
+@pytest.mark.parametrize('fault', ['missing-manifest', 'missing-index', 'wrong-snapshot', 'mismatched-parent', 'symlink'])
+def test_dispose_object_scores_corpus_refuses_unsafe_artifacts(fault, tmp_path) -> None:
+    repository, _db, _resolver = _repository()
+    corpus = _ready_corpus(tmp_path)
+    run = tmp_path / 'run-owned'
+    if fault == 'missing-manifest':
+        (run / 'manifest.json').unlink()
+    elif fault == 'missing-index':
+        (run / 'scores.sqlite3').unlink()
+    elif fault == 'wrong-snapshot':
+        connection = sqlite3.connect(run / 'scores.sqlite3')
+        try:
+            connection.execute("UPDATE metadata SET value = 'foreign' WHERE key = 'snapshot_id'")
+            connection.commit()
+        finally:
+            connection.close()
+    elif fault == 'mismatched-parent':
+        foreign_file = tmp_path / 'foreign-associations.jsonl'
+        foreign_file.write_bytes(b'{}\n')
+        corpus = corpus.model_copy(update={'file_path': str(foreign_file)})
+    else:
+        actual = tmp_path / 'actual-run-target'
+        run.rename(actual)
+        run.symlink_to(actual, target_is_directory=True)
+
+    # Every failure leaves the named artifact or its real symlink target inspectable.
+    with pytest.raises(ValueError):
+        repository.dispose_object_scores_corpus(corpus)
+    if fault == 'symlink':
+        assert (tmp_path / 'actual-run-target' / 'manifest.json').is_file()
+    else:
+        assert run.is_dir()
+    assert (tmp_path / 'run-owned').exists()
 
 # Public Function: Verify explicit Course source validation accepts active registry
 # nodes through generic delegation even when they have no qualifying associations.

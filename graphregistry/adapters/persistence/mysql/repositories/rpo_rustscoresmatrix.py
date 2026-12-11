@@ -5,14 +5,23 @@
 # scoped _RUST tables, with invalidation enabled only for the initial batch.
 from __future__ import annotations
 from collections.abc import Mapping, Sequence
+from hashlib import sha256
+from pathlib import Path
 from time import perf_counter
+import json
+import os
+import re
+import shutil
+import sqlite3
+import tempfile
+import uuid
 from graphdb.adapters.rendering.rdr_sqlquery import print_sql
 from loguru import logger as sysmsg
 from sqlalchemy import bindparam, text
 from graphregistry.application.ports.repositories.prt_databaseclient import DatabaseClient
 from graphregistry.application.ports.repositories.resolvers import SchemaResolver
 from graphregistry.common.config import ScoresConfig
-from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, CoursePairScore
+from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, CoursePairScore, DiskScoreCorpus
 from graphregistry.domain.models.values.mdl_typepairs import ONTOLOGY_OBJECT_TYPES, EdgeTypePair
 from graphregistry.domain.types import ActionSet
 
@@ -57,23 +66,17 @@ class MySQLRustScoresMatrixRepository:
         self.verbose = verbose
         self.write_batch_size = write_batch_size
 
-    # Public Method: Read every active qualifying concept association for the unique
-    # types in one canonical pair. Named type and threshold parameters preserve the
-    # complete candidate population while preventing values from entering SQL text.
-    def load_object_scores(
+    # Internal Method: Build the one extraction contract shared by list and file
+    # producers. Canonical types determine stable bind names, and both paths return
+    # only active qualifying rows without imposing a database filesort.
+    def _object_score_extraction(
         self,
         type_pair: EdgeTypePair,
         min_concept_score: float,
-        actions: ActionSet = ('commit',),
-    ) -> list[CourseConceptScore]:
-        # Canonical ordering gives cross-type extraction a deterministic type sequence;
-        # de-duplication reduces same-type families to one catalog population filter.
+    ) -> tuple[str, str, str, dict, tuple[str, ...]]:
         canonical = type_pair.canonical_order
         object_types = tuple(dict.fromkeys(canonical.as_tuple))
         engine_name, cache_schema = self.schema_resolver.for_graph_cache()
-
-        # Render one placeholder per unique type and bind the threshold independently,
-        # allowing the same query structure for same-type and cross-type extraction.
         type_placeholders = ', '.join(f":object_type_{index}" for index in range(len(object_types)))
         parameters = {
             f"object_type_{index}": object_type
@@ -88,6 +91,24 @@ class MySQLRustScoresMatrixRepository:
                        AND score >= :min_concept_score
 
             """
+        return engine_name, cache_schema, query, parameters, object_types
+
+    # Public Method: Read every active qualifying concept association for the unique
+    # types in one canonical pair. Named type and threshold parameters preserve the
+    # complete candidate population while preventing values from entering SQL text.
+    def load_object_scores(
+        self,
+        type_pair: EdgeTypePair,
+        min_concept_score: float,
+        actions: ActionSet = ('commit',),
+    ) -> list[CourseConceptScore]:
+        # Reuse the file producer's exact active-row query while retaining list
+        # materialization solely for the default in-memory execution path.
+        canonical = type_pair.canonical_order
+        engine_name, _cache_schema, query, parameters, object_types = self._object_score_extraction(
+            type_pair,
+            min_concept_score,
+        )
 
         # Avoid a database filesort because the typed gateway already sorts every
         # object and concept deterministically. Timings distinguish extraction time
@@ -122,6 +143,191 @@ class MySQLRustScoresMatrixRepository:
             )
             for row in rows
         ]
+
+    # Public Method: Export one fresh corpus as GraphDB JSON objects per line without
+    # materializing associations. A unique run directory, content digest, extraction
+    # manifest, and atomic renames expose the descriptor only after a complete export.
+    def export_object_scores(
+        self,
+        type_pair: EdgeTypePair,
+        min_concept_score: float,
+        cache_root: str | Path,
+        actions: ActionSet = ('commit',),
+        fetch_size: int = 5000,
+        requested_sources_by_type: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> DiskScoreCorpus:
+        # Reject an invalid streaming chunk before creating artifacts or issuing SQL.
+        if fetch_size <= 0:
+            raise ValueError('fetch_size must be greater than zero')
+        canonical = type_pair.canonical_order
+        engine_name, cache_schema, query, parameters, object_types = self._object_score_extraction(
+            type_pair,
+            min_concept_score,
+        )
+        if 'print' in actions:
+            print_sql(query, title='rUsTCVecD')
+        requested_sources = requested_sources_by_type or {}
+        requested_objects = tuple(sorted({
+            (object_type, object_id)
+            for object_type, object_ids in requested_sources.items()
+            if object_type in object_types
+            for object_id in object_ids
+        }))
+
+        # A newly allocated run directory is the only location this exporter writes.
+        # Failures leave an incomplete private directory for diagnosis and can never
+        # be reinterpreted as an existing ready corpus or trigger pair publication.
+        root = Path(cache_root)
+        root.mkdir(parents=True, exist_ok=True)
+        run_directory = Path(tempfile.mkdtemp(prefix='run-', dir=root))
+        temporary_jsonl = run_directory / 'associations.jsonl.exporting'
+        jsonl_path = run_directory / 'associations.jsonl'
+        index_path = run_directory / 'scores.sqlite3'
+        manifest_path = run_directory / 'manifest.json'
+        sysmsg.info(
+            f"Rust {canonical.from_object_type}-to-{canonical.to_object_type}: "
+            f"streaming active associations for {object_types} to {temporary_jsonl}"
+        )
+        self.db.execute_query_stream_to_file(
+            engine_name  = engine_name,
+            query        = query,
+            schema_name  = cache_schema,
+            params       = parameters,
+            fetch_size   = fetch_size,
+            output_file  = str(temporary_jsonl),
+            query_id     = 'rUsTCVecD',
+        )
+
+        # Count and hash the completed stream incrementally. Parsing one object at a
+        # time verifies the producer shape without turning the export into Python rows.
+        digest = sha256()
+        association_count = 0
+        required_fields = {'object_type', 'object_id', 'concept_id', 'score'}
+        with temporary_jsonl.open('rb') as exported:
+            for line_number, line in enumerate(exported, start=1):
+                if not line.strip():
+                    raise ValueError(f'Blank JSONL association at line {line_number}')
+                record = json.loads(line)
+                if not isinstance(record, dict) or not required_fields.issubset(record):
+                    raise ValueError(f'Invalid JSONL association at line {line_number}')
+                digest.update(line)
+                association_count += 1
+        os.replace(temporary_jsonl, jsonl_path)
+
+        # The immutable signature binds extraction policy to the exported bytes. The
+        # native builder independently verifies this digest before creating its index.
+        snapshot_id = uuid.uuid4().hex
+        manifest = {
+            'schema_version'    : 1,
+            'state'             : 'complete',
+            'snapshot_id'       : snapshot_id,
+            'association_count' : association_count,
+            'object_types'      : object_types,
+            'requested_objects' : requested_objects,
+            'min_concept_score' : min_concept_score,
+            'file'              : jsonl_path.name,
+            'content_sha256'    : digest.hexdigest(),
+        }
+        temporary_manifest = run_directory / 'manifest.json.writing'
+        with temporary_manifest.open('x', encoding='utf-8') as output:
+            json.dump(manifest, output, sort_keys=True)
+            output.write('\n')
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_manifest, manifest_path)
+        return DiskScoreCorpus(
+            file_path         = str(jsonl_path),
+            index_path        = str(index_path),
+            manifest_path     = str(manifest_path),
+            snapshot_id       = snapshot_id,
+            content_sha256    = digest.hexdigest(),
+            association_count = association_count,
+            object_types      = object_types,
+            requested_objects = requested_objects,
+            min_concept_score = min_concept_score,
+        )
+
+    # Public Method: Dispose one explicit, complete descriptor-owned run directory.
+    # All descriptor paths must agree on the same direct run-* child of its cache root;
+    # symlinks, missing manifests, and incompatible or unready indexes refuse deletion.
+    def dispose_object_scores_corpus(self, corpus: DiskScoreCorpus) -> None:
+        # Anchor every descriptor component before inspecting or deleting anything.
+        # The run directory itself is the only recursive-deletion target authorized here.
+        manifest_path = Path(corpus.manifest_path)
+        file_path = Path(corpus.file_path)
+        base_index_path = Path(corpus.index_path)
+        run_directory = manifest_path.parent
+        if not run_directory.name.startswith('run-') or len(run_directory.name) == len('run-'):
+            raise ValueError('Disk corpus must belong to a nonempty run-* cache child')
+        if (manifest_path != run_directory / 'manifest.json'
+                or file_path.parent != run_directory
+                or base_index_path.parent != run_directory
+                or file_path.name != 'associations.jsonl'):
+            raise ValueError('Disk corpus descriptor paths have mismatched parents')
+        cache_root = run_directory.parent
+        if (run_directory == cache_root
+                or cache_root.is_symlink()
+                or not cache_root.is_dir()
+                or run_directory.is_symlink()
+                or not run_directory.is_dir()):
+            raise ValueError('Disk corpus cache/run directory is missing or is a symlink')
+        if (manifest_path.is_symlink()
+                or file_path.is_symlink()
+                or not manifest_path.is_file()
+                or not file_path.is_file()):
+            raise ValueError('Disk corpus export and manifest must be real files in the owned run directory')
+        with manifest_path.open(encoding='utf-8') as source:
+            manifest = json.load(source)
+        expected_manifest = {
+            'schema_version'    : corpus.schema_version,
+            'state'             : 'complete',
+            'snapshot_id'       : corpus.snapshot_id,
+            'association_count' : corpus.association_count,
+            'object_types'      : list(corpus.object_types),
+            'requested_objects' : [list(item) for item in corpus.requested_objects],
+            'min_concept_score' : corpus.min_concept_score,
+            'file'              : file_path.name,
+            'content_sha256'    : corpus.content_sha256,
+        }
+        if any(manifest.get(key) != value for key, value in expected_manifest.items()):
+            raise ValueError('Disk corpus manifest does not match its descriptor')
+
+        # Validate every canonical base or policy-suffixed ready index before removing
+        # the whole run. An absent, foreign, corrupt, or incomplete index blocks disposal.
+        policy_indexes = sorted(run_directory.glob('scores-*.sqlite3'))
+        index_paths = ([base_index_path] if base_index_path.exists() else []) + policy_indexes
+        if not index_paths:
+            raise ValueError('Disk corpus has no canonical or policy-specific ready index')
+        for index_path in dict.fromkeys(index_paths):
+            if index_path.parent != run_directory or index_path.is_symlink() or not index_path.is_file():
+                raise ValueError('Disk corpus index must be a real file in the owned run directory')
+            if (index_path != base_index_path
+                    and re.fullmatch(r'scores-[0-9a-f]{16}-[0-9a-f]{16}-[01]\.sqlite3', index_path.name) is None):
+                raise ValueError('Disk corpus policy index has a noncanonical filename')
+            connection = sqlite3.connect(f'{index_path.as_uri()}?mode=ro', uri=True)
+            try:
+                metadata = dict(connection.execute('SELECT key, value FROM metadata'))
+                association_count = connection.execute('SELECT COUNT(*) FROM concept_weights').fetchone()[0]
+                object_count = connection.execute('SELECT COUNT(*) FROM objects').fetchone()[0]
+            finally:
+                connection.close()
+            expected_metadata = {
+                'schema_version'    : str(corpus.schema_version),
+                'state'             : 'ready',
+                'snapshot_id'       : corpus.snapshot_id,
+                'object_types'      : json.dumps(corpus.object_types, separators=(',', ':')),
+                'requested_objects' : json.dumps(corpus.requested_objects, separators=(',', ':')),
+                'content_sha256'    : corpus.content_sha256,
+                'association_count' : str(corpus.association_count),
+                'object_count'      : str(object_count),
+            }
+            if (association_count != corpus.association_count
+                    or any(metadata.get(key) != value for key, value in expected_metadata.items())):
+                raise ValueError('Disk corpus canonical ready index does not match its descriptor')
+
+        # Only this verified child is removed; sibling run exports, underscore streams,
+        # snapshot directories, and all other cache-root entries remain untouched.
+        shutil.rmtree(run_directory)
 
     # Public Method: Delegate established Course vector extraction to the generic
     # reader so old callers receive the same active-vector semantics with typed rows.

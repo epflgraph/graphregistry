@@ -1,7 +1,7 @@
 # graphregistry/domain/models/pipeline/mdl_scores.py
 from __future__ import annotations
 from typing import Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from graphregistry.domain.models.entities.mdl_base import NodeKey
 from graphregistry.domain.models.values.mdl_cachestate import CacheState
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
@@ -72,6 +72,33 @@ class CourseConceptScore(BaseModel):
     # Detection confidence remains meaningful input and is exponentiated only
     # inside the numerical calculation.
     score: float = Field(ge=0, allow_inf_nan=False)
+
+# Identify one immutable, complete JSONL association snapshot and the SQLite index
+# derived from it. Extraction metadata and a content digest cross every adapter so
+# a stale snapshot can never silently feed a different pair or threshold policy.
+#==================#
+# Class Definition #
+#==================#
+class DiskScoreCorpus(BaseModel):
+    """A bounded-scoring corpus stored in a unique on-disk run directory."""
+
+    # Freeze the descriptor after publication so both scoring directions resolve
+    # the same exported rows, extraction policy, and prepared native index.
+    model_config = ConfigDict(frozen=True)
+    schema_version: Literal[1] = 1
+    file_path: str = Field(min_length=1)
+    index_path: str = Field(min_length=1)
+    manifest_path: str = Field(min_length=1)
+    snapshot_id: str = Field(min_length=1)
+    content_sha256: str = Field(pattern=r'^[0-9a-f]{64}$')
+    association_count: int = Field(ge=0)
+    object_types: tuple[str, ...] = Field(min_length=1)
+    requested_objects: tuple[tuple[str, str], ...] = ()
+    min_concept_score: float = Field(ge=0, allow_inf_nan=False)
+
+# Accept either the established materialized associations or the explicit disk
+# descriptor. No adapter needs to infer a desired backend from a string or path.
+ScoreCorpus = list[CourseConceptScore] | DiskScoreCorpus
 
 # Define the complete metric contract independently from the legacy thresholds.
 # In particular, concept-score filtering and final cosine filtering are separate

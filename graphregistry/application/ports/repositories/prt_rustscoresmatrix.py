@@ -5,8 +5,9 @@
 # legacy consolidation; Course-only helpers retain the established calling API.
 from __future__ import annotations
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Protocol
-from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, CoursePairScore
+from graphregistry.domain.models.pipeline.mdl_scores import CourseConceptScore, CoursePairScore, DiskScoreCorpus
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
 from graphregistry.domain.types import ActionSet
 
@@ -27,6 +28,25 @@ class RustScoresMatrixRepository(Protocol):
         min_concept_score: float,
         actions: ActionSet = ('commit',),
     ) -> list[CourseConceptScore]:
+        ...
+
+    # Public Method: Stream the same active extraction to a fresh JSONL snapshot and
+    # return its immutable descriptor only after the file and manifest are complete.
+    def export_object_scores(
+        self,
+        type_pair: EdgeTypePair,
+        min_concept_score: float,
+        cache_root: str | Path,
+        actions: ActionSet = ('commit',),
+        fetch_size: int = 5000,
+        requested_sources_by_type: Mapping[str, tuple[str, ...]] | None = None,
+    ) -> DiskScoreCorpus:
+        ...
+
+    # Public Method: Delete only the exact completed run directory named by this
+    # descriptor after all ownership and ready-index checks pass. The application
+    # invokes this capability only when the user explicitly enables cleanup.
+    def dispose_object_scores_corpus(self, corpus: DiskScoreCorpus) -> None:
         ...
 
     # Public Method: Preserve the Course-only extraction API by delegating to the

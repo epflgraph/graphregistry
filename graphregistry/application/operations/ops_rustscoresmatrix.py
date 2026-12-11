@@ -22,14 +22,18 @@ from graphregistry.domain.types import ActionSet
 class RustScoresMatrixOperations:
 
     # Public Method: Capture persistence and scoring capabilities plus the maximum
-    # number of sources scored per batch. The prepared target corpus remains complete;
-    # this limit bounds native/Python result rows and each publication's memory peak.
+    # number of sources scored per batch plus one immutable corpus execution policy.
+    # Disk runs require their validated cache root now, before any extraction begins;
+    # the batch limit bounds result rows and publication size, not corpus index size.
     def __init__(
         self,
         repository: RustScoresMatrixRepository,
         scorer: CourseSimilarityScorer,
         source_batch_size: int = 128,
         progress_mode: str = 'bar',
+        execution_backend: str = 'in_memory',
+        disk_cache_root: str | None = None,
+        disk_cleanup_completed: bool = False,
     ) -> None:
         # Validate inexpensive execution options before a caller can initiate snapshot
         # extraction. Interactive bars remain the default; lines are real ordered
@@ -38,10 +42,19 @@ class RustScoresMatrixOperations:
             raise ValueError('source_batch_size must be greater than zero')
         if progress_mode not in ('bar', 'lines'):
             raise ValueError("progress_mode must be either 'bar' or 'lines'")
+        if execution_backend not in ('in_memory', 'disk_backed'):
+            raise ValueError('execution_backend must be either in_memory or disk_backed')
+        if execution_backend == 'disk_backed' and (disk_cache_root is None or not disk_cache_root.strip()):
+            raise ValueError('disk_cache_root is required for disk_backed execution')
+        if not isinstance(disk_cleanup_completed, bool):
+            raise ValueError('disk_cleanup_completed must be a boolean')
         self.repository = repository
         self.scorer = scorer
         self.source_batch_size = source_batch_size
         self.progress_mode = progress_mode
+        self.execution_backend = execution_backend
+        self.disk_cache_root = disk_cache_root
+        self.disk_cleanup_completed = disk_cleanup_completed
 
     # Public Method: Preserve established Course-to-Course callers by constructing
     # its canonical family and delegating to the generic typed operation.
@@ -133,14 +146,62 @@ class RustScoresMatrixOperations:
                     )
 
         # All relevant orientations reuse this one complete association snapshot.
-        # Native preparation still occurs separately per direction when both expire;
-        # this intentionally favors straightforward correctness over prepared-once reuse.
-        associations = self.repository.load_object_scores(
-            type_pair         = canonical,
-            min_concept_score = params.min_concept_score,
-            actions           = actions,
-        )
+        # Disk descriptors additionally share one prepared index; memory preparation
+        # retains its established per-direction behavior for backward compatibility.
+        if self.execution_backend == 'in_memory':
+            associations = self.repository.load_object_scores(
+                type_pair         = canonical,
+                min_concept_score = params.min_concept_score,
+                actions           = actions,
+            )
+        else:
+            requested_sources = pending
+            if requested_sources is None and source_object_ids is not None:
+                requested_sources = {canonical.from_object_type: source_object_ids}
+            associations = self.repository.export_object_scores(
+                type_pair                 = canonical,
+                min_concept_score         = params.min_concept_score,
+                cache_root                = self.disk_cache_root,
+                actions                   = actions,
+                requested_sources_by_type = requested_sources,
+            )
 
+        # Complete snapshots become eligible for explicitly requested disposal only
+        # after scoring and every publication outcome is known. Export failures never
+        # enter this block, leaving incomplete run directories untouched for diagnosis.
+        try:
+            return self._score_loaded_pair(
+                associations      = associations,
+                canonical         = canonical,
+                params            = params,
+                source_object_ids = source_object_ids,
+                actions           = actions,
+                pending           = pending,
+            )
+        finally:
+            if self.execution_backend == 'disk_backed' and self.disk_cleanup_completed:
+                try:
+                    self.repository.dispose_object_scores_corpus(associations)
+                except Exception as cleanup_error:
+                    # Cleanup diagnostics must not replace either the computed result or
+                    # an active scoring/publication exception already leaving this frame.
+                    sysmsg.warning(
+                        f"Could not dispose completed scoring corpus {associations.manifest_path}: "
+                        f"{cleanup_error}"
+                    )
+
+    # Internal Method: Validate manual sources, score each pending direction, and
+    # publish its batches. The caller owns corpus acquisition and any final disposal,
+    # keeping this method independent of filesystem policy and partial export cleanup.
+    def _score_loaded_pair(
+        self,
+        associations,
+        canonical: EdgeTypePair,
+        params: PoweredCosineParams,
+        source_object_ids: tuple[str, ...] | None,
+        actions: ActionSet,
+        pending: Mapping[str, tuple[str, ...]] | None,
+    ) -> RustScoresMatrixStats:
         # Manual callers retain their original canonical source validation after the
         # snapshot read. Full runs infer the source population inside the typed gateway.
         if pending is None and source_object_ids is not None:
@@ -189,19 +250,25 @@ class RustScoresMatrixOperations:
         # The first committed publication across both directions invalidates the union
         # of typed pending endpoints. Later opposite-direction rows only upsert, even
         # when the first direction yielded an empty batch or no native batches at all.
-        stats = RustScoresMatrixStats(input_associations=len(associations))
+        input_associations = (
+            len(associations)
+            if self.execution_backend == 'in_memory'
+            else associations.association_count
+        )
+        stats = RustScoresMatrixStats(input_associations=input_associations)
         invalidate = True
         last_source_ids = source_object_ids
         for source_type, target_type, direction_source_ids, reverse in directions:
             last_source_ids = direction_source_ids
             batches = self.scorer.score_object_batches(
-                associations       = associations,
-                params             = params,
-                source_object_ids  = direction_source_ids,
-                batch_size         = self.source_batch_size,
-                source_object_type = source_type,
-                target_object_type = target_type,
-                progress_mode      = self.progress_mode,
+                associations            = associations,
+                params                  = params,
+                source_object_ids       = direction_source_ids,
+                batch_size              = self.source_batch_size,
+                source_object_type      = source_type,
+                target_object_type      = target_type,
+                progress_mode           = self.progress_mode,
+                pending_sources_by_type = pending,
             )
             for pairs in batches:
                 if reverse:

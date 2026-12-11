@@ -1,12 +1,12 @@
 [package]
-name = "course_similarity"
+name = "object_similarity"
 version = "0.1.0"
 edition = "2021"
-description = "Exact sparse course similarity with a numeric-only Rust core"
+description = "Exact sparse object similarity with in-memory and SQLite Rust cores"
 license = "MIT"
 
 [lib]
-name = "course_similarity_rust"
+name = "object_similarity_rust"
 crate-type = ["cdylib", "rlib"]
 
 [features]
@@ -20,3 +20,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 indicatif = "0.17"
 pyo3 = "0.23"
 rayon = "1.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
