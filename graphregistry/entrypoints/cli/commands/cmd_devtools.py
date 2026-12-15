@@ -1,4 +1,7 @@
 # graphregistry/entrypoints/cli/commands/cmd_devtools.py
+# Expose low-level cache, airflow, and index workflows for advanced operators.
+# Native experiments and manual ontology snapshots are explicit opt-ins; legacy
+# score-matrix commands retain their historical targets unless production opts in.
 from __future__ import annotations
 from datetime import date, timedelta
 from typing import Annotated, Literal
@@ -398,6 +401,34 @@ def cmd_devtools_cache_scores_matrix(
         params  = ScoreConsolidationParams(),
         actions = parse_actions(actions),
     )
+
+# Public Function: Manually project a complete legacy Ontology_AS snapshot into the
+# Rust ontology matrix without recomputing relationships. This command is intentionally
+# separate from compute so a stale platform snapshot cannot overwrite fresh native work.
+@app.command(name="cache-ontology-rust-copy")
+def cmd_devtools_cache_ontology_rust_copy(
+    ctx: typer.Context,
+    env: Annotated[str, EnvOption()] = DEFAULT_ENV,
+    verbose: Annotated[bool, VerboseOption()] = False,
+    actions: Annotated[str, typer.Option("--actions", help="Comma-separated actions: print,eval,commit.")] = "print,eval,commit",
+) -> None:
+    """Copy legacy ontology adjusted scores into the Rust schema without normalization."""
+    del env  # Registry uses the configured environment internally.
+    cli_ctx: CLIContext = ctx.obj
+
+    # Reject invalid action names before dependency construction creates any clients.
+    action_set = parse_actions(actions)
+    scores_repo = build_scoresmatrix_repository(
+        db            = cli_ctx.db,
+        global_config = cli_ctx.global_config,
+        scores_config = cli_ctx.scores_config,
+        verbose       = verbose,
+    )
+
+    # The repository owns the four-column-key idempotent upsert and reports its target;
+    # eval counts the complete source while print/eval modes issue no migration write.
+    stats = scores_repo.migrate_legacy_ontology_as_rust(actions=action_set)
+    _print_propagation_summary([stats])
 
 # Public Function: Recalculate neighbours for a canonical object-type pair through
 # the sparse scorer and publish only its comparison matrices ending in _RUST.

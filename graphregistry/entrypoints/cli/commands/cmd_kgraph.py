@@ -1,4 +1,7 @@
 # graphregistry/entrypoints/cli/commands/cmd_kgraph.py
+# Orchestrate production formula refresh, source-pending native scoring, established
+# ontology-copy projection, and index patching across the knowledge graph. Command
+# wiring performs no work at import time and compute never resets processing flags.
 from __future__ import annotations
 from datetime import date
 from typing import Annotated
@@ -67,8 +70,8 @@ def cmd_kgraph_compute(
     )
 
     # Ordinary configured pairs and Category,Category use the validated native IDF
-    # family. Every other selected ontology pair retains its existing consolidation
-    # branch, including object-to-ontology copies and Concept,Concept relationships.
+    # family. Other established ontology-copy branches explicitly target AS_RUST while
+    # retaining their existing source scores; no snapshot backfill runs in this command.
     # Empty pending pairs skip native construction entirely, avoiding corpus reads,
     # native imports/scoring, and invalidating transactions instead of doing full runs.
     native_operations = None
@@ -76,11 +79,19 @@ def cmd_kgraph_compute(
         canonical = type_pair.canonical_order
         native_family = canonical.as_tuple == ('Category', 'Category') or not canonical.is_ontology_tuple
         if not native_family:
+            # Object-to-ontology and Concept-Concept are the documented copy flows.
+            # Curated-area self-pairs retain their separate legacy branch rather than
+            # being mislabeled as native scores or given fabricated copy metadata.
+            copied_ontology_family = (
+                canonical.as_tuple == ('Concept', 'Concept')
+                or (canonical.is_ontology_tuple and canonical.from_object_type != canonical.to_object_type)
+            )
             scores_repo.consolidate_matrix(
-                type_pair       = canonical,
-                params          = consolidation_params,
-                update_averages = True,
-                actions         = ('commit',),
+                type_pair          = canonical,
+                params             = consolidation_params,
+                update_averages    = True,
+                actions            = ('commit',),
+                destination_suffix = '_RUST' if copied_ontology_family else '',
             )
             continue
 

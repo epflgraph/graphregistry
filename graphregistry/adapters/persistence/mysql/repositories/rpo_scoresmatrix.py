@@ -1,4 +1,7 @@
 # graphregistry/adapters/persistence/mysql/repositories/rpo_scoresmatrix.py
+# Build and consolidate configured object-pair score matrices while keeping native
+# Rust calculations separate from legacy ontology-copy projections. Explicit dry-run
+# actions render or measure SQL; only commit actions issue writes through the client.
 from __future__ import annotations
 from typing import TYPE_CHECKING
 from loguru import logger as sysmsg
@@ -17,6 +20,9 @@ from graphregistry.domain.types import ActionSet, ScoreMatrixKind
 if TYPE_CHECKING:
     from graphregistry.application.ports.repositories.prt_databaseclient import DatabaseClient
 
+# Persist legacy matrix calculations unchanged by default and add explicitly opted-in
+# Rust destinations for established ontology-copy relationships. The adapter also owns
+# the separate manual snapshot that copies legacy ontology rows without recomputing them.
 #==================#
 # Class Definition #
 #==================#
@@ -178,10 +184,11 @@ class MySQLScoresMatrixRepository(ScoresMatrixRepository):
     # Method Group: Consolidation                                    #
     #================================================================#
 
-    # Public Method: Consolidate the adjusted-scores matrix of one edge
-    # family, optionally refreshing the rolling averages, mirroring the
-    # legacy consolidate_scores_matrix method.
-    def consolidate_matrix(self, type_pair: EdgeTypePair, params: ScoreConsolidationParams, update_averages: bool = False, actions: ActionSet = ('commit',)) -> None:
+    # Public Method: Consolidate one adjusted-scores matrix with the legacy SQL and
+    # destination by default. An explicit destination suffix extends only established
+    # ontology-copy branches with Rust metadata; it never reroutes ordinary normalized
+    # matrices, turns Category-Category into a copy, or requests average-table writes.
+    def consolidate_matrix(self, type_pair: EdgeTypePair, params: ScoreConsolidationParams, update_averages: bool = False, actions: ActionSet = ('commit',), destination_suffix: str = '') -> None:
         engine_name, airflow_schema = self.schema_resolver.for_airflow()
         _, cache_schema = self.schema_resolver.for_graph_cache()
         canonical = type_pair.canonical_order
@@ -202,20 +209,29 @@ class MySQLScoresMatrixRepository(ScoresMatrixRepository):
         # Ontology object-to-X families (excluding the same-type pairs) copy
         # from the pre-calculated object-to-ontology final scores tables.
         same_type_ontology = (from_type, to_type) in (('Category', 'Category'), ('Concept', 'Concept'), ('Curated area', 'Curated area'))
-        if (from_type in ONTOLOGY_OBJECT_TYPES or to_type in ONTOLOGY_OBJECT_TYPES) and not same_type_ontology:
+        object_ontology_copy = (from_type in ONTOLOGY_OBJECT_TYPES or to_type in ONTOLOGY_OBJECT_TYPES) and not same_type_ontology
 
-            # The ontology type names the final scores table and its id column.
+        # Only actual copy branches may use the extended destination schema. The zero
+        # support count means NOT APPLICABLE: these relationships have no measured shared
+        # concept support. It does not claim that legacy sources measured zero in common.
+        copy_table_name = as_table_name + destination_suffix
+        extended_columns = ', raw_score, n_concepts_in_common' if destination_suffix else ''
+        if object_ontology_copy:
+
+            # The ontology type names the final scores table and its id column. The Rust
+            # copy preserves the source score verbatim and does not fabricate support.
             ontology_type = from_type if from_type in ONTOLOGY_OBJECT_TYPES else to_type
             id_column = f"{ontology_type.lower().replace(' ', '_')}_id"
             table_suffix = ontology_type.title().replace(' ', '')
+            raw_score_projection = ', score AS raw_score, 0 AS n_concepts_in_common' if destination_suffix else ''
             sql_query = f"""
-                    REPLACE INTO {cache_schema}.{as_table_name}
-                                 (from_object_type, from_object_id, to_object_type, to_object_id, score, to_process, deleted)
+                    REPLACE INTO {cache_schema}.{copy_table_name}
+                                 (from_object_type, from_object_id, to_object_type, to_object_id, score{extended_columns}, to_process, deleted)
                           SELECT object_type    AS from_object_type,
                                  object_id      AS from_object_id,
                                  '{ontology_type}' AS to_object_type,
                                  {id_column} AS to_object_id,
-                                 score, to_process, 0 AS deleted
+                                 score{raw_score_projection}, to_process, 0 AS deleted
                             FROM {cache_schema}.Edges_N_Object_N_{table_suffix}_T_FinalScores
                            WHERE to_process = 1
                              AND deleted = 0
@@ -225,14 +241,17 @@ class MySQLScoresMatrixRepository(ScoresMatrixRepository):
         # Concept-to-concept families consolidate the undirected concept edges
         # flagged on either endpoint.
         elif (from_type, to_type) == ('Concept', 'Concept'):
+            # Canonical ontology semantics already provide normalised_score; the optional
+            # extended projection duplicates that value as raw_score and never applies cosine.
+            raw_score_projection = ', normalised_score AS raw_score, 0 AS n_concepts_in_common' if destination_suffix else ''
             sql_query = f"""
-                    REPLACE INTO {cache_schema}.{as_table_name}
-                                 (from_object_type, from_object_id, to_object_type, to_object_id, score, to_process, deleted)
+                    REPLACE INTO {cache_schema}.{copy_table_name}
+                                 (from_object_type, from_object_id, to_object_type, to_object_id, score{extended_columns}, to_process, deleted)
                           SELECT 'Concept'        AS from_object_type,
                                  from_id          AS from_object_id,
                                  'Concept'        AS to_object_type,
                                  to_id            AS to_object_id,
-                                 normalised_score AS score,
+                                 normalised_score AS score{raw_score_projection},
                                  s1.to_process OR s2.to_process AS to_process,
                                  0 AS deleted
                             FROM {self.global_config.schema_ontology}.Edges_N_Concept_N_Concept_T_Undirected c
@@ -321,6 +340,76 @@ class MySQLScoresMatrixRepository(ScoresMatrixRepository):
                 verbose     = 'print' in actions,
                 query_id    = 'qHE7tP6J',
             )
+
+    #================================================================#
+    # Method Group: Manual ontology snapshot                         #
+    #================================================================#
+
+    # Public Method: Copy the complete legacy Ontology_AS snapshot into Ontology_AS_RUST
+    # for the manually requested migration. Upserting on the four typed endpoint columns
+    # makes repeated calls data-idempotent while retaining every score and status bit.
+    # This one-off projection never recomputes native scores and is deliberately absent
+    # from compute, which would otherwise let stale snapshots overwrite fresh native rows.
+    def migrate_legacy_ontology_as_rust(self, actions: ActionSet = ('commit',)) -> PropagationStats:
+        engine_name, cache_schema = self.schema_resolver.for_graph_cache()
+        source_table = 'Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS'
+        target_table = 'Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST'
+        stats = PropagationStats(target=f'{cache_schema}.{target_table}')
+
+        # Empty action sets remain side-effect free and return the resolved target so a
+        # caller can still explain which migration was requested.
+        if len(actions) == 0:
+            sysmsg.warning("No actions specified. Nothing to do.")
+            return stats
+        if 'eval' in actions and 'commit' not in actions:
+            sysmsg.warning("Executing in evaluation mode only.")
+
+        # Evaluation counts the whole source snapshot. There are no activity, deletion,
+        # threshold, or pending-row filters because tombstones and status bits must migrate.
+        sql_eval_query = f"""
+                    SELECT COUNT(*) AS n_rows
+                      FROM {cache_schema}.{source_table}
+                """
+        if 'eval' in actions:
+            if 'print' in actions:
+                print_sql(sql_eval_query, title='oAsRustE')
+            rows = self.db.execute_query(engine_name=engine_name, query=sql_eval_query, query_id='oAsRustE')
+            stats.rows_flagged = rows[0][0] if rows and rows[0] else 0
+
+        # The unique key comprises from_type/from_id/to_type/to_id. INSERT ... ON
+        # DUPLICATE KEY therefore refreshes matching rows without replacing their identity.
+        # raw_score repeats the legacy score; n_concepts_in_common=0 means NOT APPLICABLE,
+        # not a measured absence of shared concepts in these non-cosine copy relationships.
+        sql_copy_query = f"""
+                     INSERT INTO {cache_schema}.{target_table}
+                                 (from_object_type, from_object_id, to_object_type, to_object_id,
+                                  score, raw_score, n_concepts_in_common, to_process, deleted)
+                           SELECT legacy.from_object_type,
+                                  legacy.from_object_id,
+                                  legacy.to_object_type,
+                                  legacy.to_object_id,
+                                  legacy.score,
+                                  legacy.score AS raw_score,
+                                  0 AS n_concepts_in_common,
+                                  legacy.to_process,
+                                  legacy.deleted
+                             FROM {cache_schema}.{source_table} legacy
+               ON DUPLICATE KEY UPDATE score = VALUES(score),
+                                       raw_score = VALUES(raw_score),
+                                       n_concepts_in_common = VALUES(n_concepts_in_common),
+                                       to_process = VALUES(to_process),
+                                       deleted = VALUES(deleted)
+                """
+        if 'print' in actions:
+            print_sql(sql_copy_query, title='oAsRustC')
+        if 'commit' in actions:
+            self.db.execute_query_in_shell(
+                engine_name = engine_name,
+                query       = sql_copy_query,
+                verbose     = self.verbose,
+                query_id    = 'oAsRustC',
+            )
+        return stats
 
     #================================================================#
     # Method Group: Combined update                                  #

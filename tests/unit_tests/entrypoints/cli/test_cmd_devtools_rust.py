@@ -2,10 +2,12 @@
 """Verify the opt-in Rust CLI parses metric scope and leaves legacy wiring alone."""
 from __future__ import annotations
 from unittest.mock import MagicMock, patch
+import pytest
 import typer
 from typer.testing import CliRunner
 from graphregistry.domain.models.pipeline.mdl_scores import RustScoresMatrixStats
-from graphregistry.entrypoints.cli.commands.cmd_devtools import cmd_devtools_cache_scores_matrix_rust
+from graphregistry.domain.models.pipeline.mdl_stats import PropagationStats
+from graphregistry.entrypoints.cli.commands.cmd_devtools import cmd_devtools_cache_ontology_rust_copy, cmd_devtools_cache_scores_matrix_rust
 
 # Public Function: Invoke the command directly with mocked construction and verify
 # both source IDs, the selected engine, evaluation actions, and scalar metric input.
@@ -159,4 +161,46 @@ def test_rust_command_rejects_invalid_execution_backend(mock_builder) -> None:
     assert result.exit_code == 2
     assert 'in_memory' in result.output
     assert 'disk_backed' in result.output
+    mock_builder.assert_not_called()
+
+# Public Function: Verify the manual ontology-copy command parses safe preview actions,
+# uses the legacy matrix repository, and forwards its resolved Rust target statistics.
+@patch('graphregistry.entrypoints.cli.commands.cmd_devtools.build_scoresmatrix_repository')
+def test_ontology_rust_copy_command_dispatches_print_eval(mock_builder) -> None:
+    context = MagicMock()
+    repository = mock_builder.return_value
+    repository.migrate_legacy_ontology_as_rust.return_value = PropagationStats(
+        target       = 'graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST',
+        rows_flagged = 11,
+    )
+
+    # Direct invocation exercises action parsing without creating a real database client.
+    cmd_devtools_cache_ontology_rust_copy(context, actions='print,eval', verbose=True)
+
+    # All collaborators and preview actions cross the command boundary unchanged.
+    assert mock_builder.call_args.kwargs['db'] is context.obj.db
+    assert mock_builder.call_args.kwargs['scores_config'] is context.obj.scores_config
+    assert mock_builder.call_args.kwargs['verbose'] is True
+    repository.migrate_legacy_ontology_as_rust.assert_called_once_with(actions=('print', 'eval'))
+
+# Public Function: Verify commit is forwarded only when explicitly requested by actions.
+@patch('graphregistry.entrypoints.cli.commands.cmd_devtools.build_scoresmatrix_repository')
+def test_ontology_rust_copy_command_dispatches_commit(mock_builder) -> None:
+    repository = mock_builder.return_value
+    repository.migrate_legacy_ontology_as_rust.return_value = PropagationStats(target='graph_cache.snapshot')
+
+    # An explicit commit action is the only invocation mode forwarded by this call.
+    cmd_devtools_cache_ontology_rust_copy(MagicMock(), actions='commit')
+
+    # The repository receives exactly the requested write action.
+    repository.migrate_legacy_ontology_as_rust.assert_called_once_with(actions=('commit',))
+
+# Public Function: Verify malformed actions fail before repository construction, ensuring
+# an invalid CLI invocation cannot accidentally trigger snapshot writes.
+@patch('graphregistry.entrypoints.cli.commands.cmd_devtools.build_scoresmatrix_repository')
+def test_ontology_rust_copy_command_rejects_invalid_actions(mock_builder) -> None:
+    with pytest.raises(typer.BadParameter):
+        cmd_devtools_cache_ontology_rust_copy(MagicMock(), actions='commit,reset')
+
+    # Parsing rejection occurs before any dependency can be built or invoked.
     mock_builder.assert_not_called()

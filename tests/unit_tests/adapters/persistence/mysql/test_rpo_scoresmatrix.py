@@ -6,6 +6,7 @@ sequences, the threshold substitution, the branch selection of the
 consolidation, and the pair derivation of the combined update.
 """
 from __future__ import annotations
+from unittest.mock import patch
 import pytest
 from graphregistry.adapters.persistence.mysql.repositories.rpo_scoresmatrix import MySQLScoresMatrixRepository
 from graphregistry.domain.models.pipeline.mdl_policies import ProcessingScope
@@ -189,6 +190,9 @@ def test_consolidate_matrix_ontology_branch() -> None:
     assert "Edges_N_Object_N_Concept_T_FinalScores" in query
     assert "concept_id AS to_object_id" in query
     assert "'Concept' AS to_object_type" in query
+    assert "ScoresMatrix_Ontology_AS" in query
+    assert "ScoresMatrix_Ontology_AS_RUST" not in query
+    assert "raw_score" not in query and "n_concepts_in_common" not in query
 
 # Public Function: Verify the concept-to-concept branch joins both endpoints.
 def test_consolidate_matrix_concept_concept_branch() -> None:
@@ -206,6 +210,55 @@ def test_consolidate_matrix_concept_concept_branch() -> None:
     assert "graph_ontology.Edges_N_Concept_N_Concept_T_Undirected" in query
     assert "s1.to_process OR s2.to_process" in query
     assert "normalised_score >= 0.3" in query
+    assert "ScoresMatrix_Ontology_AS_RUST" not in query
+    assert "raw_score" not in query and "n_concepts_in_common" not in query
+
+# Public Function: Verify opted-in object-to-ontology copies retain their score and add
+# only the required Rust metadata, even when legacy average updates were requested.
+def test_consolidate_matrix_ontology_rust_copy_schema() -> None:
+    repo, db = _make_repo()
+    repo.consolidate_matrix(
+        type_pair          = EdgeTypePair(from_object_type="Person", to_object_type="Concept"),
+        params             = ScoreConsolidationParams(),
+        update_averages    = True,
+        actions            = ('commit',),
+        destination_suffix = '_RUST',
+    )
+
+    # The complete FinalScores score remains both score and raw_score; zero explicitly
+    # represents inapplicable support rather than a measured shared-concept result.
+    query = db.write_calls[0]["query"]
+    assert db.write_query_ids() == ['qHE7tP6J']
+    assert "ScoresMatrix_Ontology_AS_RUST" in query
+    assert "score, raw_score, n_concepts_in_common, to_process, deleted" in query
+    assert "score, score AS raw_score, 0 AS n_concepts_in_common, to_process" in query
+    assert "Edges_N_Object_N_Concept_T_FinalScores" in query
+    assert "normalised_score" not in query
+    assert "ScoresMatrix_AVG" not in query and "EXP(" not in query
+    assert db.read_calls == []
+
+# Public Function: Verify Concept-Concept copies canonical normalised_score without any
+# IDF, powered cosine, average refresh, or sigmoid recomputation.
+def test_consolidate_matrix_concept_concept_rust_copy_schema() -> None:
+    repo, db = _make_repo()
+    repo.consolidate_matrix(
+        type_pair          = EdgeTypePair(from_object_type="Concept", to_object_type="Concept"),
+        params             = ScoreConsolidationParams(score_threshold=0.3),
+        update_averages    = True,
+        actions            = ('commit',),
+        destination_suffix = '_RUST',
+    )
+
+    # The same canonical score feeds both numeric fields while endpoint processing
+    # semantics and the established source threshold stay unchanged.
+    query = db.write_calls[0]["query"]
+    assert db.write_query_ids() == ['qHE7tP6J']
+    assert "ScoresMatrix_Ontology_AS_RUST" in query
+    assert "normalised_score AS score, normalised_score AS raw_score, 0 AS n_concepts_in_common" in query
+    assert "normalised_score >= 0.3" in query
+    assert "s1.to_process OR s2.to_process" in query
+    assert "ScoresMatrix_AVG" not in query and "EXP(" not in query
+    assert db.read_calls == []
 
 # Public Function: Verify the adjusted-scores branch with average refresh.
 def test_consolidate_matrix_adjusted_with_averages() -> None:
@@ -252,6 +305,69 @@ def test_consolidate_matrix_missing_average_skips() -> None:
 
     # The averages are refreshed but the adjusted scores are skipped.
     assert db.write_query_ids() == ['gs1ieZYM']
+
+#================================================================#
+# Function Group: Legacy ontology snapshot tests                 #
+#================================================================#
+
+# Public Function: Verify print/eval renders both migration statements and counts
+# the complete source without issuing a write through the fake database.
+@patch('graphregistry.adapters.persistence.mysql.repositories.rpo_scoresmatrix.print_sql')
+def test_migrate_legacy_ontology_as_rust_print_eval(mock_print_sql) -> None:
+    repo, db = _make_repo()
+    db.results_by_query_id['oAsRustE'] = [(37,)]
+
+    # Rendering and evaluation can inspect the complete migration without committing.
+    stats = repo.migrate_legacy_ontology_as_rust(actions=('print', 'eval'))
+
+    # The count, target, read query id, and two rendered query ids expose preview results.
+    assert stats.target == 'graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST'
+    assert stats.rows_flagged == 37
+    assert db.write_calls == []
+    assert [call['query_id'] for call in db.read_calls] == ['oAsRustE']
+    assert [call.kwargs['title'] for call in mock_print_sql.call_args_list] == ['oAsRustE', 'oAsRustC']
+    copy_query = mock_print_sql.call_args_list[1].args[0]
+    assert 'ScoresMatrix_Ontology_AS legacy' in copy_query
+    assert 'ScoresMatrix_Ontology_AS_RUST' in copy_query
+
+# Public Function: Verify repeated commits submit the same four-key upsert with verbatim
+# endpoint, score, and status projections and no threshold or destructive reset.
+def test_migrate_legacy_ontology_as_rust_commit_is_idempotent_projection() -> None:
+    repo, db = _make_repo()
+
+    # Running the one-off snapshot twice must generate the same upsert each time.
+    repo.migrate_legacy_ontology_as_rust(actions=('commit',))
+    repo.migrate_legacy_ontology_as_rust(actions=('commit',))
+
+    # Compare every projected column and verify that no filter or score formula creeps in.
+    assert db.write_query_ids() == ['oAsRustC', 'oAsRustC']
+    assert db.write_calls[0]['query'] == db.write_calls[1]['query']
+    query = db.write_calls[0]['query']
+    assert 'INSERT INTO graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST' in query
+    assert 'FROM graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS legacy' in query
+    for column in ('from_object_type', 'from_object_id', 'to_object_type', 'to_object_id'):
+        assert f'legacy.{column}' in query
+    assert 'legacy.score,\n                                  legacy.score AS raw_score,' in query
+    assert '0 AS n_concepts_in_common' in query
+    assert 'legacy.to_process' in query and 'legacy.deleted' in query
+    assert 'ON DUPLICATE KEY UPDATE' in query
+    assert 'to_process = VALUES(to_process)' in query
+    assert 'deleted = VALUES(deleted)' in query
+    assert 'WHERE' not in query and 'EXP(' not in query and 'AVG(' not in query
+    assert 'DROP' not in query and 'TRUNCATE' not in query
+    assert db.read_calls == []
+
+# Public Function: Verify an empty action set resolves statistics but performs no I/O.
+def test_migrate_legacy_ontology_as_rust_without_actions_does_nothing() -> None:
+    repo, db = _make_repo()
+
+    # An explicitly empty request may report its destination but cannot touch the database.
+    stats = repo.migrate_legacy_ontology_as_rust(actions=())
+
+    # No evaluation count or write query is expected for an empty request.
+    assert stats.rows_flagged == 0
+    assert stats.target.endswith('ScoresMatrix_Ontology_AS_RUST')
+    assert db.read_calls == [] and db.write_calls == []
 
 #================================================================#
 # Function Group: Combined update tests                          #

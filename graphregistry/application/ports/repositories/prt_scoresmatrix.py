@@ -1,4 +1,7 @@
 # graphregistry/application/ports/repositories/prt_scoresmatrix.py
+# Define persistence operations for shared-concept, adjusted, and native score matrices.
+# Legacy consolidation remains the default contract; Rust ontology copies and their
+# manual snapshot backfill require explicit operations or destination options.
 from __future__ import annotations
 from typing import Protocol, runtime_checkable
 from graphregistry.domain.models.pipeline.mdl_policies import ProcessingScope
@@ -7,6 +10,8 @@ from graphregistry.domain.models.pipeline.mdl_stats import PropagationStats
 from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
 from graphregistry.domain.types import ActionSet
 
+# Coordinate matrix calculation and consolidation without exposing SQL to applications.
+# Implementations preserve legacy defaults and report snapshot evaluation statistics.
 #==================#
 # Class Definition #
 #==================#
@@ -29,10 +34,16 @@ class ScoresMatrixRepository(Protocol):
     def calculate_matrix(self, type_pair: EdgeTypePair, params: ScoreConsolidationParams, actions: ActionSet = ('commit',)) -> PropagationStats | None:
         ...
 
-    # Public Method: Consolidate the adjusted-scores matrix of one edge family,
-    # optionally refreshing the rolling averages, mirroring the legacy
-    # consolidate_scores_matrix method.
-    def consolidate_matrix(self, type_pair: EdgeTypePair, params: ScoreConsolidationParams, update_averages: bool = False, actions: ActionSet = ('commit',)) -> None:
+    # Public Method: Consolidate the adjusted-scores matrix of one edge family with
+    # legacy behavior by default. destination_suffix affects only established ontology
+    # copy branches, whose extended projections retain score and set inapplicable support.
+    def consolidate_matrix(self, type_pair: EdgeTypePair, params: ScoreConsolidationParams, update_averages: bool = False, actions: ActionSet = ('commit',), destination_suffix: str = '') -> None:
+        ...
+
+    # Public Method: Manually copy all legacy ontology adjusted-score rows to the Rust
+    # table, preserving typed keys, scores, processing flags, and tombstones. Evaluation
+    # reports the source count; commit performs an idempotent upsert without recalculation.
+    def migrate_legacy_ontology_as_rust(self, actions: ActionSet = ('commit',)) -> PropagationStats:
         ...
 
     # Public Method: Select the canonical edge families shared by legacy and

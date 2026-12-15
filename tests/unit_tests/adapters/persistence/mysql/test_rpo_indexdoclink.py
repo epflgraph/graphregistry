@@ -9,6 +9,7 @@ created tables and views start existing, dropped views stop existing.
 """
 from __future__ import annotations
 import re
+import pytest
 from graphregistry.adapters.persistence.mysql.repositories.rpo_indexdoclink import MySQLIndexDocLinkRepository
 from graphregistry.domain.models.pipeline.mdl_indexdocs import DocLinkTypeKey
 from graphregistry.domain.models.pipeline.mdl_policies import LinkSelectionPolicy, OrderRule
@@ -325,6 +326,35 @@ def test_horizontal_patch_sem_research_matrix() -> None:
     create = db.write_calls[0]["query"]
     assert "graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Research_AS_RUST" in create
 
+# Public Function: Verify every ontology matrix family, including reversed orientations
+# and Category-Concept, resolves to the migrated Rust table while ordinary unmapped pairs
+# still fail rather than falling back to an education matrix.
+def test_semantic_matrix_names_use_rust_for_all_ontology_families() -> None:
+    repo, db = _make_repo()
+    pairs = [
+        ('Category', 'Category'), ('Concept', 'Concept'), ('Category', 'Concept'), ('Concept', 'Category'),
+        ('Category', 'Course'), ('Course', 'Category'), ('Category', 'Person'), ('Person', 'Category'),
+        ('Category', 'Publication'), ('Publication', 'Category'), ('Category', 'Startup'), ('Startup', 'Category'),
+        ('Category', 'Unit'), ('Unit', 'Category'), ('Category', 'Widget'), ('Widget', 'Category'),
+        ('Concept', 'Course'), ('Course', 'Concept'), ('Concept', 'Lecture'), ('Lecture', 'Concept'),
+        ('Concept', 'MOOC'), ('MOOC', 'Concept'), ('Concept', 'Notebook'), ('Notebook', 'Concept'),
+        ('Concept', 'Person'), ('Person', 'Concept'), ('Concept', 'Publication'), ('Publication', 'Concept'),
+        ('Concept', 'Startup'), ('Startup', 'Concept'), ('Concept', 'Unit'), ('Unit', 'Concept'),
+        ('Concept', 'Widget'), ('Widget', 'Concept'), ('Course', 'Curated area'), ('Curated area', 'Course'),
+    ]
+
+    # Name resolution is pure and always keeps the fixed ontology domain independent of
+    # configured ordinary education/research mappings.
+    for doc_type, link_type in pairs:
+        key = DocLinkTypeKey(doc_type=doc_type, link_type=link_type, partition='SEM')
+        assert repo._semantic_scores_matrix_table_name(key) == 'Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST'
+    assert db.read_calls == [] and db.write_calls == []
+
+    # Unknown ordinary tuples must retain the original mapping error, not gain a default.
+    unknown = DocLinkTypeKey(doc_type='Person', link_type='Lecture', partition='SEM')
+    with pytest.raises(ValueError, match='No corresponding scores matrix table'):
+        repo._semantic_scores_matrix_table_name(unknown)
+
 # Public Function: Verify the Category-Category SEM patch uses the native matrix
 # and drops the flipped self-loop insert.
 def test_horizontal_patch_sem_selfloop() -> None:
@@ -341,24 +371,24 @@ def test_horizontal_patch_sem_selfloop() -> None:
     assert db.write_query_ids() == ['TmpHpCreate', 'Del6hv6h', 'InsFwdKuT', 'TmpHpDrop']
     assert "graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST" in db.write_calls[0]["query"]
 
-# Public Function: Verify other ontology matrix pairs retain their legacy source.
-def test_horizontal_patch_sem_legacy_ontology_matrix_sources() -> None:
+# Public Function: Verify non-native ontology matrix pairs also read their migrated
+# Rust source during horizontal patching instead of retaining an ordinary legacy fallback.
+def test_horizontal_patch_sem_copied_ontology_matrix_sources() -> None:
     cases = [
-        ("Concept", "Concept", "Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS"),
-        ("Category", "Concept", "Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS"),
+        ("Concept", "Concept", "Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST"),
+        ("Category", "Concept", "Edges_N_Object_N_Object_T_ScoresMatrix_Ontology_AS_RUST"),
     ]
 
-    # Rebuild each legacy ontology pair independently so its complete source
-    # table name is checked without inheriting another pair's scratch queries.
+    # Rebuild each copied ontology pair independently so its complete source table
+    # name is checked without inheriting another pair's scratch queries.
     for doc_type, link_type, expected_table in cases:
         repo, db = _make_repo()
         key = DocLinkTypeKey(doc_type=doc_type, link_type=link_type, partition="SEM")
         repo.horizontal_patch(key=key, policy=_sem_policy(), actions=('commit',))
 
-        # The complete legacy table is selected without an _AS_RUST suffix.
+        # Both self and mixed ontology relations select the complete AS_RUST table.
         create = db.write_calls[0]["query"]
         assert f"graph_cache.{expected_table}" in create
-        assert f"graph_cache.{expected_table}_RUST" not in create
 
 # Public Function: Verify the eval mode manages the scratch table but writes
 # no patch rows.

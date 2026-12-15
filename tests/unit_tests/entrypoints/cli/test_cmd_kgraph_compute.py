@@ -92,18 +92,23 @@ def test_compute_orders_formulas_and_dispatches_native_pending_families(
         assert params.top_n == 50
         assert call.kwargs['actions'] == ('commit',)
 
-    # Object-to-ontology copy, Concept consolidation, and the unsupported self-ontology
-    # family follow the legacy repository branch without any ordinary-matrix SQL pass.
-    consolidated = [call.kwargs['type_pair'].as_tuple for call in scores.consolidate_matrix.call_args_list]
+    # Established object-to-ontology and Concept copies explicitly select their Rust
+    # projection. The separate Curated-area self branch remains untouched, and no manual
+    # snapshot backfill is allowed to overwrite fresh production calculations.
+    consolidated = [
+        (call.kwargs['type_pair'].as_tuple, call.kwargs['destination_suffix'])
+        for call in scores.consolidate_matrix.call_args_list
+    ]
     assert consolidated == [
-        ('Category', 'Course'),
-        ('Concept', 'Concept'),
-        ('Curated area', 'Curated area'),
+        (('Category', 'Course'), '_RUST'),
+        (('Concept', 'Concept'), '_RUST'),
+        (('Curated area', 'Curated area'), ''),
     ]
     for call in scores.consolidate_matrix.call_args_list:
         assert call.kwargs['update_averages'] is True
         assert call.kwargs['params'].score_threshold == 0.1
         assert call.kwargs['actions'] == ('commit',)
+    scores.migrate_legacy_ontology_as_rust.assert_not_called()
     scores.update_matrix.assert_not_called()
     scores.calculate_matrix.assert_not_called()
     change.reset_flags.assert_not_called()

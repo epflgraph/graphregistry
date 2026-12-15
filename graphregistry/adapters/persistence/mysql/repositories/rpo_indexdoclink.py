@@ -1,4 +1,7 @@
 # graphregistry/adapters/persistence/mysql/repositories/rpo_indexdoclink.py
+# Patch document-link projections from cache buildups and semantic score sources.
+# Exactly-one-ontology links retain FinalScores while matrix-backed pairs resolve
+# configured domains and consume migrated native/copy AS_RUST sources without fallback.
 from __future__ import annotations
 import re
 from typing import TYPE_CHECKING
@@ -383,20 +386,13 @@ class MySQLIndexDocLinkRepository(IndexDocLinkRepository):
             )
         return f"Edges_N_Object_N_Object_T_ScoresMatrix_{domain.title()}_{kind}"
 
-    # Internal Method: Select the adjusted-scores matrix consumed by semantic
-    # doc-link patches. Ordinary pairs and Category-Category use the native
-    # _AS_RUST matrices; all other ontology pairs retain the legacy _AS source.
+    # Internal Method: Select the AS_RUST matrix consumed by every matrix-backed
+    # semantic doc-link patch. Ontology includes native Category-Category and migrated
+    # copy families; exactly-one Category/Concept pairs never reach this resolver.
     def _semantic_scores_matrix_table_name(self, key: DocLinkTypeKey) -> str:
-        from graphregistry.domain.models.values.mdl_typepairs import EdgeTypePair
-
-        # Canonicalize the unordered pair so selection does not depend on the
-        # document/link direction used by the current index projection.
-        canonical = EdgeTypePair(from_object_type=key.doc_type, to_object_type=key.link_type).canonical_order
-        kind = 'AS_RUST' if not canonical.is_ontology_tuple or canonical.as_tuple == ('Category', 'Category') else 'AS'
-
-        # Delegate domain mapping and error handling to the existing resolver,
-        # preserving failures for unmapped ordinary pairs without a fallback.
-        return self._scores_matrix_table_name(key, kind)
+        # Delegate canonicalization, fixed ontology routing, configured education/research
+        # mapping, and unknown-pair errors to the existing resolver without any fallback.
+        return self._scores_matrix_table_name(key, 'AS_RUST')
 
     # Public Method: Patch and re-rank the links of one projection, adding
     # missing links, replacing stale ones with new scores, and reordering,
