@@ -1,4 +1,6 @@
 {
     "type": "Course",
-    "id_pattern": "MICRO-*"
+    "id_pattern": "MICRO-*",
+    "limit": 10,
+    "offset": 3
 }

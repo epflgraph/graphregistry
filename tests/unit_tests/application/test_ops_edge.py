@@ -30,8 +30,64 @@ class TestEdgeOperationsCrud:
         edge_ops.save(make_edge(from_object_id="CS-250", to_object_id="p-2"))
         edge_ops.save(make_edge(from_object_id="MATH-203", to_object_id="p-3"))
 
-        rows = edge_ops.list(object_type=("Course", "Person"), id_pattern="CS*")
+        rows, has_more = edge_ops.list(object_type=("Course", "Person"), id_pattern="CS*")
         assert len(rows) == 2
+        assert has_more is False
+
+    # Public Method: Verify that consecutive operation pages preserve order and continuation.
+    def test_list_pages_without_duplicates(self, edge_ops: EdgeOperations) -> None:
+        # Save three edges whose source IDs establish an unambiguous page order.
+        edge_ops.save(make_edge(from_object_id="CS-433", to_object_id="p-1"))
+        edge_ops.save(make_edge(from_object_id="CS-250", to_object_id="p-2"))
+        edge_ops.save(make_edge(from_object_id="MATH-203", to_object_id="p-3"))
+
+        # Read two-row pages so the second call exercises a non-zero offset.
+        first_rows, first_has_more = edge_ops.list(
+            object_type = ("Course", "Person"),
+            limit       = 2,
+            offset      = 0,
+        )
+        second_rows, second_has_more = edge_ops.list(
+            object_type = ("Course", "Person"),
+            limit       = 2,
+            offset      = 2,
+        )
+
+        # The first page advertises continuation and the exhaustive second page does not.
+        assert [row[1] for row in first_rows] == ["CS-250", "CS-433"]
+        assert first_has_more is True
+        assert [row[1] for row in second_rows] == ["MATH-203"]
+        assert second_has_more is False
+
+    # Public Method: Verify that an exactly full result does not advertise another page.
+    def test_list_exact_page_boundary(self, edge_ops: EdgeOperations) -> None:
+        # Store precisely as many edges as the requested one-page limit.
+        edge_ops.save(make_edge(from_object_id="CS-433", to_object_id="p-1"))
+        edge_ops.save(make_edge(from_object_id="CS-250", to_object_id="p-2"))
+
+        # Request both rows without enough remaining data to fill the lookahead row.
+        rows, has_more = edge_ops.list(
+            object_type = ("Course", "Person"),
+            limit       = 2,
+            offset      = 0,
+        )
+
+        # The page is full, but termination is known because no additional row exists.
+        assert len(rows) == 2
+        assert has_more is False
+
+    # Public Method: Verify that a filter with no matches produces an exhausted empty page.
+    def test_list_empty_page(self, edge_ops: EdgeOperations) -> None:
+        # Query an empty repository through the same public paginated operation.
+        rows, has_more = edge_ops.list(
+            object_type = ("Course", "Person"),
+            limit       = 1000,
+            offset      = 0,
+        )
+
+        # No rows and no continuation marker tell consumers to stop immediately.
+        assert rows == []
+        assert has_more is False
 
     def test_delete(self, edge_ops: EdgeOperations) -> None:
         edge = make_edge(from_object_id="CS-433", to_object_id="p-1")

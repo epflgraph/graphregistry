@@ -91,10 +91,24 @@ class EdgeOperations:
     # Method Group: Basic Edge CRUD/persistence operations           #
     #================================================================#
 
-    # Public Method: List edges of a given object-type pair and optional ID pattern.
-    def list(self, object_type: tuple[str, str], id_pattern: str | None = None) -> list[tuple[str, str, str, str, str]]:
+    # Public Method: Retrieve one bounded page of edges and its continuation flag.
+    # Keep transaction and schema selection behind the repository port while the
+    # entrypoint supplies the caller's validated limit and offset.
+    def list(
+        self,
+        object_type: tuple[str, str],
+        id_pattern: str | None = None,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> tuple[list[tuple[str, str, str, str, str]], bool]:
+        # Read one page inside a unit of work so the adapter manages the session lifecycle.
         with self.uow_factory() as uow:
-            return uow.edges.list(object_type=object_type, id_pattern=id_pattern)
+            return uow.edges.list(
+                object_type = object_type,
+                id_pattern  = id_pattern,
+                limit       = limit,
+                offset      = offset,
+            )
 
     # Public Method: Check whether a single edge exists.
     def exists(self, key: EdgeKey) -> bool:

@@ -19,6 +19,7 @@ Registry |
 
 **List of utilities:**<br/>
 [Dash](https://github.com/epflgraph/graphdashboard) |
+[Vibes](https://github.com/epflgraph/graphvibes) |
 [DB client](https://github.com/epflgraph/graphdb-client) |
 [ES client](https://github.com/epflgraph/graphes-client) |
 [SDK](https://github.com/epflgraph/graph-sdk) |

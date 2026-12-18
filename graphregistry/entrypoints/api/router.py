@@ -168,17 +168,30 @@ def nodes_list(request: apispecs.APINodesListRequest, node_ops: NodeOperations =
     """
     List existing nodes for one object type.
     """
-    # Fetch list of nodes from the database for the given object type and optional id pattern
-    rows = node_ops.list(object_type=request.type, id_pattern=request.id_pattern)
+    # Fetch one bounded page for the object type and optional ID pattern. The operation
+    # returns a continuation flag derived from the adapter's single lookahead row.
+    rows, has_more = node_ops.list(
+        object_type = request.type,
+        id_pattern  = request.id_pattern,
+        limit       = request.limit,
+        offset      = request.offset,
+    )
 
-    # Convert list of tuples returned by the repository to list of NodeKey objects
+    # Convert only this page's tuples to domain keys, keeping response work proportional
+    # to the requested limit rather than the total number of matching database rows.
     node_keys = [NodeKey.from_tuple(tuple(row)) for row in rows]
 
     # Convert NodeKey objects to the spec format (type/id) for the response
     node_key_specs = [SpecMapper.to_node_key_spec(key) for key in node_keys]
 
-    # Return the list of node key specs and the count in the response
-    return apispecs.APINodesListResponse(nodes=node_key_specs, count=len(node_key_specs))
+    # Echo the page coordinates so clients can advance by the returned limit until has_more is false.
+    return apispecs.APINodesListResponse(
+        nodes    = node_key_specs,
+        count    = len(node_key_specs),
+        limit    = request.limit,
+        offset   = request.offset,
+        has_more = has_more,
+    )
 
 # API Endpoint: /api/nodes/exists
 # Public Method: Check whether one node exists
@@ -355,20 +368,29 @@ def edges_list(request: apispecs.APIEdgesListRequest, edge_ops: EdgeOperations =
     """
     List existing edges for one pair of object types.
     """
-    # Fetch list of edges from the database for the given pair of object types and optional
-    # id pattern
-    rows = edge_ops.list(object_type=(request.from_type, request.to_type), id_pattern=request.id_pattern)
+    # Fetch one bounded page for the type pair and optional ID pattern. The operation
+    # returns a continuation flag derived from the adapter's single lookahead row.
+    rows, has_more = edge_ops.list(
+        object_type = (request.from_type, request.to_type),
+        id_pattern  = request.id_pattern,
+        limit       = request.limit,
+        offset      = request.offset,
+    )
 
-    # Convert list of tuples returned by the repository to list of EdgeKey objects
+    # Convert only this page's tuples to domain keys, keeping response work proportional
+    # to the requested limit rather than the total number of matching database rows.
     edge_keys = [EdgeKey.from_tuple(tuple(row)) for row in rows]
 
     # Convert EdgeKey objects to the spec format (from_type/from_id/to_type/to_id/context)
     edge_key_specs = [SpecMapper.to_edge_key_spec(key) for key in edge_keys]
 
-    # Return the list of edge key specs and the count in the response
+    # Echo the page coordinates so clients can advance by the returned limit until has_more is false.
     return apispecs.APIEdgesListResponse(
-        edges = edge_key_specs,
-        count = len(edge_key_specs)
+        edges    = edge_key_specs,
+        count    = len(edge_key_specs),
+        limit    = request.limit,
+        offset   = request.offset,
+        has_more = has_more,
     )
 
 # API Endpoint: /api/edges/exists

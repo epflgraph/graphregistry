@@ -21,7 +21,7 @@ The environment is selected once per API process via the `GRAPHREGISTRY_API_ENV`
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/api/nodes/list` | List node keys for a type. |
+| POST | `/api/nodes/list` | List one `limit`/`offset` page of node keys for a type. |
 | POST | `/api/nodes/exists` | Check if one node exists. |
 | POST | `/api/nodes/exists_many` | Check if many nodes exist. |
 | POST | `/api/nodes/get` | Get one node. |
@@ -35,7 +35,7 @@ The environment is selected once per API process via the `GRAPHREGISTRY_API_ENV`
 
 | Method | Path | Description |
 |--------|------|-------------|
-| POST | `/api/edges/list` | List edge keys for a type pair. |
+| POST | `/api/edges/list` | List one `limit`/`offset` page of edge keys for a type pair. |
 | POST | `/api/edges/exists` | Check if one edge exists. |
 | POST | `/api/edges/exists_many` | Check if many edges exist. |
 | POST | `/api/edges/get` | Get one edge. |
@@ -44,6 +44,14 @@ The environment is selected once per API process via the `GRAPHREGISTRY_API_ENV`
 | POST | `/api/edges/save_many` | Save many edges. |
 | POST | `/api/edges/delete` | Delete one edge. |
 | POST | `/api/edges/delete_many` | Delete many edges. |
+
+### Paginate node and edge lists
+
+`/api/nodes/list` and `/api/edges/list` require `limit` (1–5000) and accept a zero-based `offset`
+that defaults to `0`. Node results are ordered by object ID; edge results are ordered by source ID,
+target ID, and context. Each response echoes `limit` and `offset`, reports the current page size in
+`count`, and exposes `has_more` for continuation. Process each page, then advance `offset` by `limit`
+until `has_more` is false; do not accumulate the complete export in memory.
 
 ## Example: save a node
 

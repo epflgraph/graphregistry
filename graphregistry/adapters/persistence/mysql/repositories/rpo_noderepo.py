@@ -134,25 +134,40 @@ class MySQLNodeRepository(NodeRepository):
     # Method Group: Basic Node CRUD/persistence operations           #
     #================================================================#
 
-    # Public Method: List nodes of a given object type and optional ID pattern
-    def list(self, object_type: str, id_pattern: str | None) -> list[tuple[str, str]]:
+    # Public Method: Read one ordered node page without materializing the full export.
+    # Fetch one additional row to detect continuation, then return only the requested
+    # number of node keys together with the continuation flag.
+    def list(
+        self,
+        object_type: str,
+        id_pattern: str | None,
+        limit: int,
+        offset: int = 0,
+    ) -> tuple[list[tuple[str, str]], bool]:
 
         # Determine the engine name and schema name for the given object type using the
         # schema resolver
         engine_name, schema_name = self.schema_resolver.for_object_type(object_type)
 
-        # Resolve the SQL query for listing nodes based on the provided object type and ID
-        # pattern
+        # Resolve a deterministic bounded query. The extra row indicates whether another
+        # page exists without counting or fetching the remainder of the filtered result.
         sql_query = resolve_sql_query(
             file_path   = sql_queries_paths["registry"]["commit"]["node_list"],
             registry    = schema_name,
             object_type = object_type,
             id_pattern  = id_pattern.replace("*", "%") if id_pattern is not None else "%",
+            limit       = limit + 1,
+            offset      = offset,
         )
 
-        # Execute the read query and return the results as a list of tuples containing
-        # object type and object ID
-        return cast(list[tuple[str, str]], self._execute_read(engine_name=engine_name, query=sql_query))
+        # Execute the bounded read and cast its raw rows to the repository's node-key shape.
+        rows = cast(
+            list[tuple[str, str]],
+            self._execute_read(engine_name=engine_name, query=sql_query),
+        )
+
+        # Hide the lookahead row from callers while exposing whether another page is available.
+        return rows[:limit], len(rows) > limit
 
     # Public Method: Check if a node with the given key exists in the database
     def exists(self, key: NodeKey) -> bool:

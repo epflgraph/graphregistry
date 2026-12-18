@@ -11,8 +11,16 @@ from graphregistry.domain.types import ActionSet
 @runtime_checkable
 class EdgeRepository(Protocol):
 
-    # Public Method: List edges of a given object type and optional ID pattern.
-    def list(self, object_type: tuple[str, str], id_pattern: str | None) -> list[tuple[str, str, str, str, str]]:
+    # Public Method: Retrieve one bounded page of edge keys for an object-type pair.
+    # The adapter returns one page plus a continuation flag so callers never need the
+    # complete filtered result set or a separate count query to walk an export.
+    def list(
+        self,
+        object_type: tuple[str, str],
+        id_pattern: str | None,
+        limit: int,
+        offset: int = 0,
+    ) -> tuple[list[tuple[str, str, str, str, str]], bool]:
         ...
 
     # Public Method: Check whether a single edge exists.

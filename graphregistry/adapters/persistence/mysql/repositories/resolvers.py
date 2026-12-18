@@ -22,7 +22,12 @@ class DefaultSchemaResolver(SchemaResolver):
 
     # Public Method: Get engine identifier and schema name for a node
     def for_node(self, key: NodeKey) -> EngineSchema:
-        schema = self.glbcfg.object_type_to_schema[key.object_type]
+        # Look up the configured schema for the key's object type, raising a
+        # descriptive error instead of a bare KeyError when the type has no
+        # schema mapping so callers can report it as a bad request.
+        schema = self.glbcfg.object_type_to_schema.get(key.object_type)
+        if schema is None:
+            raise ValueError(f"Unknown node object type '{key.object_type}'.")
         return (self.engine_name, schema)
 
     # Public Method: Get engine identifier and schema name for an edge
@@ -30,18 +35,33 @@ class DefaultSchemaResolver(SchemaResolver):
         a = key.from_object_type
         b = key.to_object_type
         edge_type = (a, b) if a <= b else (b, a)
-        schema = self.glbcfg.object2object_type_to_schema[edge_type]
+        # Look up the configured schema for the normalized type pair, raising a
+        # descriptive error instead of a bare KeyError when the pair has no
+        # schema mapping so callers can report it as a bad request.
+        schema = self.glbcfg.object2object_type_to_schema.get(edge_type)
+        if schema is None:
+            raise ValueError(f"Unknown edge type pair ('{a}', '{b}').")
         return (self.engine_name, schema)
 
     # Public Method: Get engine identifier and schema name for an object type (node or edge)
     def for_object_type(self, object_type: str | tuple[str, str]) -> EngineSchema:
+        # Resolve a single object type through the node schema mapping, raising a
+        # descriptive error instead of a bare KeyError when the type has no
+        # schema mapping so callers can report it as a bad request.
         if type(object_type) is str:
-            schema = self.glbcfg.object_type_to_schema[object_type]
+            schema = self.glbcfg.object_type_to_schema.get(object_type)
+            if schema is None:
+                raise ValueError(f"Unknown object type '{object_type}'.")
             return (self.engine_name, schema)
+        # Resolve a type pair through the edge schema mapping using the same
+        # normalization as for_edge, raising a descriptive error instead of a
+        # bare KeyError when the pair has no configured schema.
         elif type(object_type) is tuple:
             a,b = object_type
             edge_type = (a, b) if a <= b else (b, a)
-            schema = self.glbcfg.object2object_type_to_schema[edge_type]
+            schema = self.glbcfg.object2object_type_to_schema.get(edge_type)
+            if schema is None:
+                raise ValueError(f"Unknown edge type pair ('{a}', '{b}').")
             return (self.engine_name, schema)
         else:
             raise ValueError(f"Invalid object_type: {object_type}")
