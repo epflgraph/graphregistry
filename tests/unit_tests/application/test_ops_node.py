@@ -44,8 +44,34 @@ class TestNodeOperationsCrud:
         node_ops.save(make_node(object_id="CS-250"))
         node_ops.save(make_node(object_id="MATH-203"))
 
-        rows = node_ops.list(object_type="Course", id_pattern="CS*")
+        rows, has_more = node_ops.list(object_type="Course", id_pattern="CS*")
         assert len(rows) == 2
+        assert has_more is False
+
+    # Public Method: Verify ordered node pages and non-overlapping offset advancement.
+    def test_list_pages_without_duplicates(self, node_ops: NodeOperations) -> None:
+        # Save three nodes in non-sorted insertion order to exercise repository ordering.
+        node_ops.save(make_node(object_id="CS-433"))
+        node_ops.save(make_node(object_id="MATH-203"))
+        node_ops.save(make_node(object_id="CS-250"))
+
+        # Read two-row pages so the second call exercises a non-zero offset.
+        first_rows, first_has_more = node_ops.list(
+            object_type = "Course",
+            limit       = 2,
+            offset      = 0,
+        )
+        second_rows, second_has_more = node_ops.list(
+            object_type = "Course",
+            limit       = 2,
+            offset      = 2,
+        )
+
+        # Both pages retain their ID order and the final page terminates the listing.
+        assert [row[1] for row in first_rows] == ["CS-250", "CS-433"]
+        assert first_has_more is True
+        assert [row[1] for row in second_rows] == ["MATH-203"]
+        assert second_has_more is False
 
     def test_delete(self, node_ops: NodeOperations) -> None:
         node = make_node(object_id="CS-433")

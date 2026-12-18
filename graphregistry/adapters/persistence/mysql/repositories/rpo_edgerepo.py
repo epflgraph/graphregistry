@@ -149,26 +149,42 @@ class MySQLEdgeRepository(EdgeRepository):
     # Method Group: Basic Edge CRUD/persistence operations           #
     #================================================================#
 
-    # Public Method: List edges of a given object-type pair and optional ID pattern.
-    def list(self, object_type: tuple[str, str], id_pattern: str | None) -> list[tuple[str, str, str, str, str]]:
+    # Public Method: Read one ordered edge page without materializing the full export.
+    # Fetch one additional row to detect continuation, then return only the requested
+    # number of edge keys together with the continuation flag.
+    def list(
+        self,
+        object_type: tuple[str, str],
+        id_pattern: str | None,
+        limit: int,
+        offset: int = 0,
+    ) -> tuple[list[tuple[str, str, str, str, str]], bool]:
 
         # Determine the engine name and schema name for the given object-type pair
         # using the schema resolver.
         engine_name, schema_name = self.schema_resolver.for_object_type(object_type)
         from_object_type, to_object_type = object_type
 
-        # Resolve the SQL query for listing edges based on the provided object types
-        # and ID pattern.
+        # Resolve a deterministic bounded query. The extra row indicates whether another
+        # page exists without counting or fetching the remainder of the filtered result.
         sql_query = resolve_sql_query(
-            file_path       = sql_queries_paths["registry"]["commit"]["edge_list"],
-            registry        = schema_name,
-            from_object_type= from_object_type,
-            to_object_type  = to_object_type,
-            id_pattern      = id_pattern.replace("*", "%") if id_pattern is not None else "%",
+            file_path        = sql_queries_paths["registry"]["commit"]["edge_list"],
+            registry         = schema_name,
+            from_object_type = from_object_type,
+            to_object_type   = to_object_type,
+            id_pattern       = id_pattern.replace("*", "%") if id_pattern is not None else "%",
+            limit            = limit + 1,
+            offset           = offset,
         )
 
-        # Execute the read query and return the results as a list of edge key tuples.
-        return cast(list[tuple[str, str, str, str, str]], self._execute_read(engine_name=engine_name, query=sql_query))
+        # Execute the bounded read and cast its raw rows to the repository's edge-key shape.
+        rows = cast(
+            list[tuple[str, str, str, str, str]],
+            self._execute_read(engine_name=engine_name, query=sql_query),
+        )
+
+        # Hide the lookahead row from callers while exposing whether another page is available.
+        return rows[:limit], len(rows) > limit
 
     # Public Method: Check whether a single edge exists.
     def exists(self, key: EdgeKey) -> bool:

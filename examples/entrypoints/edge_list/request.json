@@ -1,5 +1,7 @@
 {
     "from_type": "Course",
     "to_type": "Person",
-    "id_pattern": "MICRO-*"
+    "id_pattern": "MICRO-*",
+    "limit": 1000,
+    "offset": 0
 }

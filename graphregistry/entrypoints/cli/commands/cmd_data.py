@@ -113,26 +113,74 @@ def cmd_data_list(
 
     # Handle the conditional case.
     if "type" in payload and "from_type" not in payload and "to_type" not in payload:
-        node_key_list = node_ops.list(
-            object_type = payload["type"],
-            id_pattern  = payload.get("id_pattern"),
-        )
-        if len(node_key_list) > 0:
-            rich.print("✅ Node(s) found matching request parameters:")
-            for node_key in node_key_list:
-                rich.print(node_key)
-        else:
+        # Read the CLI's optional page controls while retaining a bounded default batch size.
+        limit = int(payload.get("limit", 1000))
+        offset = int(payload.get("offset", 0))
+
+        # Reject invalid SQL page coordinates before opening a database session.
+        if not 1 <= limit <= 5000:
+            raise typer.BadParameter("Node-list 'limit' must be between 1 and 5000.")
+        if offset < 0:
+            raise typer.BadParameter("Node-list 'offset' must be greater than or equal to zero.")
+
+        # Print each page before fetching the next one, preserving complete CLI output without
+        # retaining the full matching node set in memory.
+        found_nodes = False
+        while True:
+            node_key_list, has_more = node_ops.list(
+                object_type = payload["type"],
+                id_pattern  = payload.get("id_pattern"),
+                limit       = limit,
+                offset      = offset,
+            )
+            if node_key_list:
+                if not found_nodes:
+                    rich.print("✅ Node(s) found matching request parameters:")
+                found_nodes = True
+                for node_key in node_key_list:
+                    rich.print(node_key)
+            if not has_more:
+                break
+            offset += limit
+
+        # Report an empty result only after the first requested page through the final page
+        # produced no matching nodes.
+        if not found_nodes:
             rich.print("❌ No node(s) found matching request parameters.")
     elif "from_type" in payload or "to_type" in payload:
-        edge_key_list = edge_ops.list(
-            object_type = (payload.get("from_type"), payload.get("to_type")),
-            id_pattern  = payload.get("id_pattern"),
-        )
-        if len(edge_key_list) > 0:
-            rich.print("✅ Edge(s) found matching request parameters:")
-            for edge_key in edge_key_list:
-                rich.print(edge_key)
-        else:
+        # Read the CLI's optional page controls while retaining a bounded default batch size.
+        limit = int(payload.get("limit", 1000))
+        offset = int(payload.get("offset", 0))
+
+        # Reject invalid SQL page coordinates before opening a database session.
+        if not 1 <= limit <= 5000:
+            raise typer.BadParameter("Edge-list 'limit' must be between 1 and 5000.")
+        if offset < 0:
+            raise typer.BadParameter("Edge-list 'offset' must be greater than or equal to zero.")
+
+        # Print each page before fetching the next one, preserving complete CLI output without
+        # retaining the full matching edge set in memory.
+        found_edges = False
+        while True:
+            edge_key_list, has_more = edge_ops.list(
+                object_type = (payload.get("from_type"), payload.get("to_type")),
+                id_pattern  = payload.get("id_pattern"),
+                limit       = limit,
+                offset      = offset,
+            )
+            if edge_key_list:
+                if not found_edges:
+                    rich.print("✅ Edge(s) found matching request parameters:")
+                found_edges = True
+                for edge_key in edge_key_list:
+                    rich.print(edge_key)
+            if not has_more:
+                break
+            offset += limit
+
+        # Report an empty result only after the first requested page through the final page
+        # produced no matching edges.
+        if not found_edges:
             rich.print("❌ No edge(s) found matching request parameters.")
     else:
         raise typer.BadParameter("JSON file must contain 'type' for nodes or 'from_type'/'to_type' for edges.")

@@ -15,8 +15,16 @@ from graphregistry.domain.types import ActionSet
 #==================#
 class NodeRepository(Protocol):
 
-    # Public Method: List nodes of a given object type and optional ID pattern.
-    def list(self, object_type: str, id_pattern: str | None) -> list[tuple[str, str]]:
+    # Public Method: Retrieve one bounded page of node keys for an object type.
+    # The adapter returns one page plus a continuation flag so callers never need the
+    # complete filtered result set or a separate count query to walk an export.
+    def list(
+        self,
+        object_type: str,
+        id_pattern: str | None,
+        limit: int,
+        offset: int = 0,
+    ) -> tuple[list[tuple[str, str]], bool]:
         ...
 
     # Public Method: Check whether a single node exists.

@@ -130,15 +130,33 @@ class FakeNodeRepository:
     def __init__(self) -> None:
         self._store: dict[tuple[str, str], Node] = {}
 
-    def list(self, object_type: str, id_pattern: str | None = None) -> list[tuple[str, str]]:
+    # Public Method: Return the requested deterministic node page from the in-memory store.
+    # Mirror the SQL adapter's ordering and one-row lookahead so application and API tests
+    # exercise the same continuation contract without requiring a database.
+    def list(
+        self,
+        object_type: str,
+        id_pattern: str | None = None,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> tuple[list[tuple[str, str]], bool]:
+        # Select nodes for the requested object type before applying the optional ID filter.
         results = [
             key.to_tuple()
             for key in (NodeKey.from_tuple(k) for k in self._store)
             if key.object_type == object_type
         ]
+
+        # Preserve the existing substring-style pattern behavior of this lightweight fake.
         if id_pattern and id_pattern != "*":
             results = [row for row in results if id_pattern.replace("*", "") in row[1]]
-        return results
+
+        # Match the SQL page order and retain one extra row to indicate continuation.
+        results.sort(key=lambda row: row[1])
+        rows = results[offset:offset + limit + 1]
+
+        # Return only requested rows while reporting whether the lookahead row was present.
+        return rows[:limit], len(rows) > limit
 
     def exists(self, key: NodeKey) -> bool:
         return key.to_tuple() in self._store
@@ -203,15 +221,33 @@ class FakeEdgeRepository:
     def _tuple(self, key: EdgeKey) -> tuple[str, ...]:
         return key.to_tuple()
 
-    def list(self, object_type: tuple[str, str], id_pattern: str | None = None) -> list[tuple[str, str, str, str, str]]:
+    # Public Method: Return the requested deterministic edge page from the in-memory store.
+    # Mirror the SQL adapter's ordering and one-row lookahead so application and API tests
+    # exercise the same continuation contract without requiring a database.
+    def list(
+        self,
+        object_type: tuple[str, str],
+        id_pattern: str | None = None,
+        limit: int = 1000,
+        offset: int = 0,
+    ) -> tuple[list[tuple[str, str, str, str, str]], bool]:
+        # Select edges for the requested type pair before applying the optional ID filter.
         results = [
             key.to_tuple()
             for key in (EdgeKey.from_tuple(k) for k in self._store)
             if (key.from_object_type, key.to_object_type) == object_type
         ]
+
+        # Preserve the existing substring-style pattern behavior of this lightweight fake.
         if id_pattern and id_pattern != "*":
             results = [row for row in results if id_pattern.replace("*", "") in row[1] or id_pattern.replace("*", "") in row[3]]
-        return results
+
+        # Match the SQL page order and retain one extra row to indicate continuation.
+        results.sort(key=lambda row: (row[1], row[3], row[4]))
+        rows = results[offset:offset + limit + 1]
+
+        # Return only requested rows while reporting whether the lookahead row was present.
+        return rows[:limit], len(rows) > limit
 
     def exists(self, key: EdgeKey) -> bool:
         return self._tuple(key) in self._store

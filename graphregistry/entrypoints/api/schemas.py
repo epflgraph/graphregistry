@@ -18,16 +18,30 @@ class StatusResponse(BaseModel):
 
 # api/nodes/list
 class APINodesListRequest(BaseModel):
-    type : str = Field(..., description="Node object type to list.")
-    id_pattern  : str | None = Field(
+    type       : str = Field(..., description="Node object type to list.")
+    id_pattern : str | None = Field(
         default     = None,
         description = "Optional wildcard pattern for object id values. `*` is supported.",
+    )
+    limit : int = Field(
+        ...,
+        ge          = 1,
+        le          = 5000,
+        description = "Maximum number of node keys to return in this page.",
+    )
+    offset : int = Field(
+        default     = 0,
+        ge          = 0,
+        description = "Number of ordered, filtered node keys to skip before this page.",
     )
 
 class APINodesListResponse(BaseModel):
     # Use NodeKeySpec for consistency with request schema (type/id)
-    nodes : list[NodeKeySpec] = Field(default_factory=list)
-    count : int = 0
+    nodes    : list[NodeKeySpec] = Field(default_factory=list)
+    count    : int = 0
+    limit    : int
+    offset   : int
+    has_more : bool
 
 # api/nodes/exists
 class APINodesExistsRequest(BaseModel):
@@ -100,17 +114,31 @@ class APINodesDeleteManyResponse(BaseModel):
 
 # api/edges/list
 class APIEdgesListRequest(BaseModel):
-    from_type : str = Field(..., description="Source node object type.")
-    to_type   : str = Field(..., description="Target node object type.")
-    id_pattern       : str | None = Field(
+    from_type  : str = Field(..., description="Source node object type.")
+    to_type    : str = Field(..., description="Target node object type.")
+    id_pattern : str | None = Field(
         default     = None,
         description = "Optional wildcard pattern applied to edge identifiers. `*` is supported.",
+    )
+    limit : int = Field(
+        ...,
+        ge          = 1,
+        le          = 5000,
+        description = "Maximum number of edge keys to return in this page.",
+    )
+    offset : int = Field(
+        default     = 0,
+        ge          = 0,
+        description = "Number of ordered, filtered edge keys to skip before this page.",
     )
 
 class APIEdgesListResponse(BaseModel):
     # Use EdgeKeySpec for consistency (from_type/from_id/to_type/to_id/context)
-    edges : list[EdgeKeySpec] = Field(default_factory=list)
-    count : int = 0
+    edges    : list[EdgeKeySpec] = Field(default_factory=list)
+    count    : int = 0
+    limit    : int
+    offset   : int
+    has_more : bool
 
 # api/edges/exists
 class APIEdgesExistsRequest(BaseModel):
