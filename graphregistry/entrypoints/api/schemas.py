@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from pydantic import BaseModel, Field
 from graphregistry.domain.models.entities.mdl_base import EdgeKey, NodeKey
+from graphregistry.domain.types import ObjectType
 # Import spec versions for response consistency
 from graphregistry.entrypoints.schemas import NodeKeySpec, EdgeKeySpec
 from graphregistry.entrypoints.schemas import NodeSpec, EdgeSpec, NodeKeySpec, EdgeKeySpec
@@ -18,7 +19,7 @@ class StatusResponse(BaseModel):
 
 # api/nodes/list
 class APINodesListRequest(BaseModel):
-    type       : str = Field(..., description="Node object type to list.")
+    type       : ObjectType = Field(..., description="Node object type to list.")
     id_pattern : str | None = Field(
         default     = None,
         description = "Optional wildcard pattern for object id values. `*` is supported.",
@@ -114,8 +115,8 @@ class APINodesDeleteManyResponse(BaseModel):
 
 # api/edges/list
 class APIEdgesListRequest(BaseModel):
-    from_type  : str = Field(..., description="Source node object type.")
-    to_type    : str = Field(..., description="Target node object type.")
+    from_type  : ObjectType = Field(..., description="Source node object type.")
+    to_type    : ObjectType = Field(..., description="Target node object type.")
     id_pattern : str | None = Field(
         default     = None,
         description = "Optional wildcard pattern applied to edge identifiers. `*` is supported.",

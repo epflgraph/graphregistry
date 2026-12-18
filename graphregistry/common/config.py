@@ -112,6 +112,7 @@ class GlobalConfig:
             'Category'       : self.schema_ontology,
             'Concept'        : self.schema_ontology,
             'Course'         : self.schema_registry,
+            'Curated area'   : self.schema_ontology,
             'Exercise'       : self.schema_registry,
             'Lecture'        : self.schema_lectures,
             'MOOC'           : self.schema_registry,
@@ -147,7 +148,9 @@ class GlobalConfig:
             ('Lecture'    , 'Transcript')      : self.schema_lectures,
             ('Lecture'    , 'Widget')          : self.schema_lectures,
             ('Category'   , 'Category')        : self.schema_ontology,
-            ('Category'   , 'Concept')         : self.schema_ontology
+            ('Category'   , 'Concept')         : self.schema_ontology,
+            ('Concept'    , 'Concept')         : self.schema_ontology,
+            ('Curated area', 'Curated area')   : self.schema_ontology
         }
 
         # Also build the inverted mapping
