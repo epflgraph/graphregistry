@@ -19,6 +19,9 @@ pytest
 pytest-cov
 pytest-xdist
 openai
-graphdb-client@git+https://github.com/epflgraph/graphdb-client.git
+# Pinned to hexa_refactor: graphregistry master imports the new graphdb-client API
+# (graphdb.client / graphdb.domain / graphdb.adapters) which does not exist on
+# graphdb-client master yet. Drop the pin once hexa_refactor merges to master.
+graphdb-client@git+https://github.com/epflgraph/graphdb-client.git@hexa_refactor
 graphes-client@git+https://github.com/epflgraph/graphes-client.git
 graphai-client@git+https://github.com/epflgraph/graphai-client.git
