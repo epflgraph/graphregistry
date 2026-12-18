@@ -1,15 +1,17 @@
 # graphregistry/database/formulas/apps/study-plan-explorer/convert_to_app_dataset.py
-# Convert the StudyPlanExplorer_* SQL export (raw snapshot in the dated export
-# folder) plus the PDF-derived placements carried by the app's current fixture
-# into the study-plan-explorer runtime dataset (studyPlans.json) and its
-# dataset.contract.json envelope. This is the reference implementation of the
-# conversion documented in DATA-FORMAT.md; the SQL formula itself only produces
-# the app-shaped graph projection, never the merged app dataset.
+# Convert the StudyPlanExplorer_* SQL export plus the immutable coursebook
+# semester scrape into the study-plan-explorer runtime dataset
+# (studyPlans.json) and its dataset.contract.json envelope. Graph tables supply
+# identities, names, placement credits/groups/years, teachers, topics and
+# similarities; only the curriculum semester slots come from public course pages.
+# No PDF input is required: a legacy fixture may optionally be supplied to audit
+# that the PDF-derived placements are all preserved in the graph+web merge.
 from __future__ import annotations
 import argparse
 import datetime as dt
 import hashlib
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -63,39 +65,10 @@ def resolve_plan_metadata(memberships: list, plan_shorts: set) -> dict:
         raise ValueError(f"Graph plans missing from membership export: {sorted(missing)}")
     return plan_rows
 
-# Public Function: Build the app's plans array and check that graph
-# membership agrees with every PDF-derived placement. Returns the plans plus
-# the two disagreement logs (PDF placement without graph membership; graph
-# membership without PDF placement) that provenance must disclose.
-def build_plans_and_check_memberships(fixture: dict, memberships: list, plan_rows: dict) -> tuple:
-    fixture_ids = {course["id"] for course in fixture["courses"]}
-    memberships_by_course = defaultdict(set)
-    graph_only = []
-    seen_graph_only = set()
-    for row in memberships:
-        if row["plan_short"] not in PLAN_MAP.values():
-            continue
-        memberships_by_course[row["course_id"]].add(row["plan_short"])
-        if row["course_id"] not in fixture_ids and (row["course_id"], row["plan_short"]) not in seen_graph_only:
-            seen_graph_only.add((row["course_id"], row["plan_short"]))
-            graph_only.append({"courseId"       : row["course_id"],
-                               "graphPlanShort" : row["plan_short"],
-                               "kind"           : "graph_membership_without_pdf_placement"})
-
-    # Every fixture placement must survive the slug remap into a plan the graph
-    # also carries for that course; anything else is a logged disagreement.
-    disagreements = []
-    for course in fixture["courses"]:
-        for placement in course["placements"]:
-            graph_short = PLAN_MAP[placement["planId"]]
-            if graph_short not in memberships_by_course.get(course["id"], set()):
-                disagreements.append({"courseId"       : course["id"],
-                                      "graphPlanShort" : graph_short,
-                                      "fixturePlanSlug": placement["planId"],
-                                      "kind"           : "pdf_placement_without_graph_membership"})
-
-    # Emit the plans array in deterministic graph-short order.
-    plans = [
+# Public Function: Emit the scoped plans in deterministic graph-short order.
+# Plan names and level are read from each plan's overall latest vintage.
+def build_plans(plan_rows: dict) -> list:
+    return [
         {
             "id"    : short,
             "name"  : {"en": plan_rows[short]["plan_name_en"], "fr": plan_rows[short]["plan_name_fr"]},
@@ -103,7 +76,164 @@ def build_plans_and_check_memberships(fixture: dict, memberships: list, plan_row
         }
         for short in sorted(PLAN_MAP.values())
     ]
-    return plans, disagreements, graph_only
+
+# Public Function: Interpret a graph course-group label using the same rule
+# that the legacy PDF parser applied to its own group headings. "Group",
+# "Groupe", "Domaine" or "option" labels mean option; blocks/core/master
+# courses default to mandatory. This is a documented label heuristic, not a
+# claim that the graph stores a first-class mandatory/option field.
+def infer_requirement(course_group: str) -> str:
+    return "option" if re.search(r"groupe|group|domaine|option", course_group, flags=re.I) else "mandatory"
+
+# Public Function: Build each course and all its placements solely from graph
+# rows and exact-vintage website evidence. The scraper's per-semester buttons
+# supply the slot; graph membership rows supply credits/group/year; graph
+# teacher rows supply instructors only for that same academic year.
+def build_scraped_courses(memberships: list, courses_sql: dict, snapshot: dict,
+                          instructor_rows: list, course_topic_sets: dict) -> tuple:
+    if snapshot.get("metadata", {}).get("schema") != "studyplan-web-placements/v1":
+        raise ValueError("Unsupported scraped-placement snapshot schema")
+    snapshot_by_pair = {
+        (membership["courseId"], membership["studyPlanId"]): membership
+        for course in snapshot["courses"] for membership in course["memberships"]
+    }
+    instructors_by_course_year = defaultdict(set)
+    for row in instructor_rows:
+        name = row["instructor_name_en"] or row["instructor_name_fr"]
+        if name:
+            instructors_by_course_year[(row["course_id"], row["academic_year"])].add(name)
+
+    # First materialize every placement for which graph and scraped evidence
+    # agree at the full studyPlanId (including its academic-year suffix).
+    placements_by_course = defaultdict(list)
+    dropped_memberships = []
+    missing_credits = []
+    missing_groups = []
+    duplicate_slots = []
+    for row in sorted(memberships, key=lambda r: (r["course_id"], r["plan_short"], r["plan_year"])):
+        course_id = row["course_id"]
+        studyplan_id = f"{row['plan_short']}-{row['plan_year']}"
+        evidence = snapshot_by_pair.get((course_id, studyplan_id))
+        if evidence is None:
+            dropped_memberships.append({"courseId"       : course_id,
+                                        "graphPlanShort" : row["plan_short"],
+                                        "planYear"       : row["plan_year"],
+                                        "kind"           : "no_web_evidence_at_membership_vintage"})
+            continue
+        slots = sorted({entry["semester"] for entry in evidence["webEntries"] if entry.get("semester")})
+        if not slots:
+            dropped_memberships.append({"courseId"       : course_id,
+                                        "graphPlanShort" : row["plan_short"],
+                                        "planYear"       : row["plan_year"],
+                                        "kind"           : "no_mappable_semester"})
+            continue
+        semester_labels = [entry["semester"] for entry in evidence["webEntries"] if entry.get("semester")]
+        if len(semester_labels) != len(slots):
+            duplicate_slots.append({"courseId"           : course_id,
+                                    "graphPlanShort"     : row["plan_short"],
+                                    "planYear"           : row["plan_year"],
+                                    "distinctSemesters"  : len(slots),
+                                    "scrapedSemesterRows": len(semester_labels)})
+        raw_credits = (row.get("credits") or "").strip() if row.get("credits") is not None else ""
+        raw_group = (row.get("course_group") or "").strip() if row.get("course_group") is not None else ""
+        # Missing facts stay absent/zero according to the no-fabrication rule;
+        # the otherwise required credits integer is explicitly reported as zero.
+        if not raw_credits.isdigit():
+            missing_credits.append({"courseId": course_id, "graphPlanShort": row["plan_short"]})
+        if not raw_group:
+            missing_groups.append({"courseId": course_id, "graphPlanShort": row["plan_short"]})
+        placements = [{
+            "planId"       : row["plan_short"],
+            "semester"     : slot,
+            "credits"      : int(raw_credits) if raw_credits.isdigit() else 0,
+            "instructors"  : sorted(instructors_by_course_year[(course_id, row["plan_year"])]),
+            "group"        : raw_group or "Study plan",
+            "requirement"  : infer_requirement(raw_group),
+            "academicYear" : int(row["plan_year"].split("-")[0]),
+            "sourcePage"   : 1,
+        } for slot in slots]
+        placements_by_course[course_id].extend(placements)
+
+    # Assemble courses only after placement evidence has selected the final set,
+    # so no placement-less course or dangling graph membership enters the app.
+    courses = []
+    name_en_fallbacks = []
+    name_fr_fallbacks = []
+    last_year_fallbacks = []
+    for course_id in sorted(placements_by_course):
+        graph_course = courses_sql.get(course_id)
+        if graph_course is None:
+            raise ValueError(f"Placed course {course_id} not found in graph course catalog")
+        placements = sorted(placements_by_course[course_id], key=lambda p: (SEMESTERS.index(p["semester"]), p["planId"]))
+        name_en = graph_course["course_name_en"] or course_id
+        if not graph_course["course_name_en"]:
+            name_en_fallbacks.append(course_id)
+        if not graph_course["course_name_fr"]:
+            name_fr_fallbacks.append(course_id)
+        if graph_course["last_year_offered"] is None:
+            last_year_fallbacks.append(course_id)
+        courses.append({
+            "id"              : course_id,
+            "code"            : graph_course["course_code"] or course_id,
+            "name"            : {"en": name_en, "fr": graph_course["course_name_fr"] or name_en},
+            "discipline"      : (graph_course["course_code"] or course_id).split("-", 1)[0],
+            "lastYearOffered" : int(graph_course["last_year_offered"] or placements[0]["academicYear"]),
+            "placements"      : placements,
+            "topics"          : sorted(course_topic_sets.get(course_id, set())),
+            "concepts"        : [],
+        })
+    diagnostics = {
+        "droppedMemberships" : dropped_memberships,
+        "missingCredits"     : missing_credits,
+        "missingGroups"      : missing_groups,
+        "duplicateSlots"     : duplicate_slots,
+        "nameEnFallbacks"    : name_en_fallbacks,
+        "nameFrFallbacks"    : name_fr_fallbacks,
+        "lastYearFallbacks"  : last_year_fallbacks,
+    }
+    return courses, diagnostics
+
+# Public Function: Audit a legacy PDF-derived fixture without depending on
+# it as producer input. Report legacy placements missing from the merge and
+# additional placements legitimately revealed by the per-term website buttons.
+def compare_legacy_placements(fixture: dict, courses: list) -> dict:
+    merged_placements = {(course["id"], placement["planId"], placement["semester"]): placement
+                         for course in courses for placement in course["placements"]}
+    merged_slots = set(merged_placements)
+    legacy_slots = set()
+    field_differences = []
+    field_difference_counts = defaultdict(int)
+    for course in fixture["courses"]:
+        for placement in course["placements"]:
+            graph_short = PLAN_MAP.get(placement["planId"], placement["planId"])
+            legacy_slots.add((course["id"], graph_short, placement["semester"]))
+            merged = merged_placements.get((course["id"], graph_short, placement["semester"]))
+            if merged is None:
+                continue
+            # Audit metadata drift only where the actual placement slot agrees,
+            # so missing placements cannot be conflated with value migrations.
+            for field in ("credits", "group", "requirement"):
+                if placement[field] != merged[field]:
+                    field_difference_counts[field] += 1
+                    field_differences.append({
+                        "courseId"       : course["id"],
+                        "planShort"      : graph_short,
+                        "semester"       : placement["semester"],
+                        "field"          : field,
+                        "legacyValue"    : placement[field],
+                        "mergedValue"    : merged[field],
+                    })
+    missing = sorted(legacy_slots - merged_slots)
+    return {
+        "legacyPlacements"            : len(legacy_slots),
+        "mergedPlacements"            : len(merged_slots),
+        "legacyPlacementsMissing"     : len(missing),
+        "additionalMergedPlacements"  : len(merged_slots - legacy_slots),
+        "legacyFieldDifferenceCounts" : dict(field_difference_counts),
+        "fieldDifferences"            : field_differences,
+        "missingDetails"              : [{"courseId": course_id, "planShort": short, "semester": semester}
+                                         for course_id, short, semester in missing],
+    }
 
 # Public Function: Build the topic catalog and per-course topic index sets.
 # Catalog ids are graph category slugs sorted deterministically; labels come
@@ -124,51 +254,6 @@ def build_topics(topics: list, fixture_ids: set) -> tuple:
     course_topic_sets = {course_id: {topic_index[topic] for topic in topic_ids}
                          for course_id, topic_ids in topics_by_course.items()}
     return topics_catalog, course_topic_sets
-
-# Public Function: Build the app's courses array. Course facts (id, code,
-# names, latest academic year) come from the graph; placements stay PDF-derived
-# from the fixture with planIds remapped to graph shorts; concepts stay empty.
-def build_courses(fixture: dict, courses_sql: dict, course_topic_sets: dict) -> tuple:
-    courses = []
-    name_fr_fallbacks = []
-    last_year_fallbacks = []
-    for fixture_course in sorted(fixture["courses"], key=lambda course: course["id"]):
-        course_id = fixture_course["id"]
-        graph_course = courses_sql.get(course_id)
-        if graph_course is None:
-            raise ValueError(f"Fixture course {course_id} not found in graph course catalog")
-
-        # English name is required by the schema; French falls back to English
-        # when the graph profile has none, and the fallback is disclosed.
-        name_en = graph_course["course_name_en"] or fixture_course["name"]["en"]
-        name_fr = graph_course["course_name_fr"] or name_en
-        if not graph_course["course_name_fr"]:
-            name_fr_fallbacks.append(course_id)
-
-        # Latest academic year comes from graph membership; the placement year
-        # is only a fallback for courses the membership export does not cover.
-        last_year = graph_course["last_year_offered"]
-        if last_year is None:
-            last_year = fixture_course["placements"][0]["academicYear"]
-            last_year_fallbacks.append(course_id)
-
-        # Remap placement planIds to graph shorts and order placements by
-        # semester then plan, mirroring the fixture's own placement ordering.
-        placements = sorted(
-            [{**placement, "planId": PLAN_MAP[placement["planId"]]} for placement in fixture_course["placements"]],
-            key=lambda placement: (SEMESTERS.index(placement["semester"]), placement["planId"]),
-        )
-        courses.append({
-            "id"              : course_id,
-            "code"            : graph_course["course_code"] or course_id,
-            "name"            : {"en": name_en, "fr": name_fr},
-            "discipline"      : (graph_course["course_code"] or course_id).split("-", 1)[0],
-            "lastYearOffered" : int(last_year),
-            "placements"      : placements,
-            "topics"          : sorted(course_topic_sets.get(course_id, set())),
-            "concepts"        : [],
-        })
-    return courses, name_fr_fallbacks, last_year_fallbacks
 
 # Public Function: Build the similarity edges among the exported courses.
 # Graph storage may hold both directions of a pair, so unordered pairs are
@@ -194,25 +279,40 @@ def build_edges(similarities: list, fixture_ids: set, course_index: dict, course
         edges.append([course_index[source], course_index[target], round(score, 4), shared_topics, []])
     return edges, collapsed
 
-# Public Function: Assemble the merged dataset and write studyPlans.json plus
-# the dataset.contract.json envelope (JSON Schema, contentHash, provenance
-# detail, plan-mapping evidence, statistics, and disagreement logs).
-def convert(export_dir: Path, fixture_path: Path) -> None:
-    fixture = json.loads(fixture_path.read_text())
+# Public Function: Assemble the graph+web merged dataset and write studyPlans.json
+# plus the dataset.contract.json envelope. The optional legacy fixture is used
+# only to compute an agreement report after the new placement set is complete.
+def convert(export_dir: Path, fixture_path: Path | None = None,
+            scrape_path: Path | None = None) -> None:
     courses_sql = {row["course_id"]: row for row in load_table(export_dir / "sql", "courses")}
     memberships = load_table(export_dir / "sql", "plan_memberships")
     topics = load_table(export_dir / "sql", "topics")
     similarities = load_table(export_dir / "sql", "similarities")
+    instructor_rows = load_table(export_dir / "sql", "instructors")
+    scrape_path = scrape_path or export_dir / "scrape" / "studyplan_web_placements.json"
+    snapshot = json.loads(scrape_path.read_text())
 
-    # Run the merge pipeline: plan metadata, membership agreement checks,
-    # topic catalog, course assembly, and edge assembly.
+    # Select courses by graph membership with exact-vintage semester evidence,
+    # then assemble their topics and graph similarity edges against that set.
     plan_rows = resolve_plan_metadata(memberships, set(PLAN_MAP.values()))
-    plans, disagreements, graph_only = build_plans_and_check_memberships(fixture, memberships, plan_rows)
-    topics_catalog, course_topic_sets = build_topics(topics, {course["id"] for course in fixture["courses"]})
-    courses, name_fr_fallbacks, last_year_fallbacks = build_courses(fixture, courses_sql, course_topic_sets)
+    plans = build_plans(plan_rows)
+    # Build the topic index after selecting all web-placed courses below.
+    plan_scope = set(PLAN_MAP.values())
+    scope_memberships = [row for row in memberships if row["plan_short"] in plan_scope]
+    all_web_placed_ids = set()
+    for course in snapshot["courses"]:
+        for membership in course["memberships"]:
+            if membership["planShort"] in plan_scope and any(entry.get("semester") for entry in membership["webEntries"]):
+                all_web_placed_ids.add(membership["courseId"])
+    topics_catalog, course_topic_sets = build_topics(topics, all_web_placed_ids)
+    courses, diagnostics = build_scraped_courses(scope_memberships, courses_sql, snapshot,
+                                                 instructor_rows, course_topic_sets)
+    course_ids = {course["id"] for course in courses}
     course_index = {course["id"]: index for index, course in enumerate(courses)}
-    edges, collapsed = build_edges(similarities, {course["id"] for course in fixture["courses"]},
-                                   course_index, course_topic_sets)
+    edges, collapsed = build_edges(similarities, course_ids, course_index, course_topic_sets)
+    fixture = json.loads(fixture_path.read_text()) if fixture_path else None
+    legacy_comparison = compare_legacy_placements(fixture, courses) if fixture else None
+    diagnostics["legacyComparison"] = legacy_comparison
 
     # Assemble the compact dataset with the four provenance disclosures.
     dataset = {
@@ -226,10 +326,11 @@ def convert(export_dir: Path, fixture_path: Path) -> None:
         "edges"       : edges,
         "provenance"  : {
             "placements": (
-                "EPFL study-plan PDFs (2026-27 vintage) parsed by the app's build_dataset.py and carried over "
-                "from the 2026-12-18 fixture; PDF wins for semester/credits/instructors/group/requirement; "
-                "planIds remapped to graph plan shorts verified by 1:1 course-set overlap; "
-                f"{len(disagreements)} graph-vs-PDF membership disagreements"
+                "Public edu.epfl.ch course-page semester buttons from immutable "
+                "scrape/studyplan_web_placements.json; credits/course_group/academicYear from graph "
+                "Course-StudyPlan edge custom fields; instructors from graph Course-Person teacher "
+                "edges at the same vintage; requirement uses the legacy label heuristic on course_group; "
+                "sourcePage=1 denotes the single HTML course page, not a PDF page"
             ),
             "similarities": (
                 "graph_cache.Edges_N_Object_N_Object_T_ScoresMatrix_Education_AS_RUST via "
@@ -249,15 +350,52 @@ def convert(export_dir: Path, fixture_path: Path) -> None:
         },
     }
 
-    # Serialize compactly with a trailing newline; the contentHash in the
-    # contract envelope is computed over exactly these bytes.
+    # Serialize compactly and assemble provenance, coverage statistics, and detailed
+    # drop/recovery diagnostics around the finalized dataset.
     dataset_json = json.dumps(dataset, ensure_ascii=False, separators=(",", ":")) + "\n"
     (export_dir / "studyPlans.json").write_text(dataset_json)
     content_hash = hashlib.sha256(dataset_json.encode()).hexdigest()
-    contract = build_contract(dataset, content_hash, plan_rows, disagreements, graph_only,
-                              name_fr_fallbacks, last_year_fallbacks, collapsed,
-                              scope_course_count=len({row["course_id"] for row in memberships
-                                                      if row["plan_short"] in PLAN_MAP.values()}))
+    contract = build_contract(dataset, content_hash, plan_rows,
+                              legacy_comparison["missingDetails"] if legacy_comparison else [],
+                              diagnostics["droppedMemberships"], diagnostics["nameFrFallbacks"],
+                              diagnostics["lastYearFallbacks"], collapsed,
+                              scope_course_count=len({row["course_id"] for row in scope_memberships}))
+    contract["source"]["placementSnapshot"] = snapshot["metadata"]
+    contract["source"]["tables"].append("StudyPlanExplorer_Instructors")
+    contract["source"]["rawSnapshot"] = (
+        "sql/ (courses.json, plan_memberships.json, topics.json, similarities.json.gz, instructors.json) "
+        "+ scrape/studyplan_web_placements.json"
+    )
+    contract["stats"].update({
+        "graphMembershipsInScope"     : len(scope_memberships),
+        "placementMemberships"        : len(scope_memberships) - len(diagnostics["droppedMemberships"]),
+        "duplicateSemesterSlots"      : len(diagnostics["duplicateSlots"]),
+        "missingCredits"              : len(diagnostics["missingCredits"]),
+        "defaultCourseGroups"         : len(diagnostics["missingGroups"]),
+        "legacyPlacementsMissing"     : legacy_comparison["legacyPlacementsMissing"] if legacy_comparison else None,
+        "additionalMergedPlacements"  : legacy_comparison["additionalMergedPlacements"] if legacy_comparison else None,
+        "legacyFieldDifferenceCounts" : legacy_comparison["legacyFieldDifferenceCounts"] if legacy_comparison else None,
+    })
+    contract["notes"] = [
+        "sourcePage=1 is the explicit page locator for a scraped single HTML course page; "
+        "it is not a fabricated PDF page reference.",
+        "requirement is inferred from the graph course_group label using the same heuristic as the "
+        "legacy PDF parser, and is not claimed as a first-class graph field.",
+        f"Missing graph credits remain zero for {len(diagnostics['missingCredits'])} memberships; "
+        "the affected course-plan pairs are listed in placementDiagnostics.",
+        f"Initialization group 'Study plan' is used for the {len(diagnostics['missingGroups'])} "
+        "memberships with no course_group value; all such pairs are listed in placementDiagnostics.",
+        "Teacher assignments are included only where their teaching_assignment_year equals the "
+        "placement vintage; no instructor evidence from other years is reused.",
+        "Semester placement rows are deduplicated by (course, plan, semester); multiple website "
+        "labels for one slot do not create duplicate placements.",
+        "Courses without SEM neighbourhood rows keep empty topics; GraphAI wikify remains a "
+        "build-time fallback, never an app runtime call.",
+    ]
+    diagnostics.pop("legacyComparison", None)
+    contract["placementDiagnostics"] = diagnostics
+    if legacy_comparison:
+        contract["legacyPdfComparison"] = legacy_comparison
     (export_dir / "dataset.contract.json").write_text(json.dumps(contract, ensure_ascii=False, indent=2) + "\n")
 
     # Report the merge statistics and the dataset content hash for the run log.
@@ -268,10 +406,10 @@ def convert(export_dir: Path, fixture_path: Path) -> None:
         "edges"                   : len(edges),
         "topics"                  : len(topics_catalog),
         "coursesWithTopics"       : len(course_topic_sets),
-        "disagreements"           : len(disagreements),
-        "graphOnlyCoursesDropped" : len({entry["courseId"] for entry in graph_only}),
-        "nameFrFallbacks"         : len(name_fr_fallbacks),
-        "collapsedDuplicateRows"  : collapsed,
+        "droppedMemberships"      : len(diagnostics["droppedMemberships"]),
+        "legacyPlacementsMissing" : legacy_comparison["legacyPlacementsMissing"] if legacy_comparison else None,
+        "additionalPlacements"    : legacy_comparison["additionalMergedPlacements"] if legacy_comparison else None,
+        "duplicateDirectedRows"   : collapsed,
         "contentHash"             : content_hash,
     }, indent=2))
 
@@ -317,7 +455,7 @@ def build_contract(dataset: dict, content_hash: str, plan_rows: dict, disagreeme
             "topics"          : {"type": "array", "items": {"type": "integer", "minimum": 0}},
             "concepts"        : {"type": "array", "items": {"type": "integer", "minimum": 0}},
         },
-        "additionalProperties" : False,
+        "additionalProperties": False,
     }
     dataset_schema = {
         "type"       : "object",
@@ -346,10 +484,10 @@ def build_contract(dataset: dict, content_hash: str, plan_rows: dict, disagreeme
             "concepts"    : {"type": "array", "items": {"type": "string", "minLength": 1}},
             "courses"     : {"type": "array", "minItems": 1, "items": course_schema},
             "edges"       : {"type": "array", "items": {
-                "type"    : "array",
-                "minItems": 5,
-                "maxItems": 5,
-                "items"   : [
+                "type"     : "array",
+                "minItems" : 5,
+                "maxItems" : 5,
+                "items"    : [
                     {"type": "integer", "minimum": 0},
                     {"type": "integer", "minimum": 0},
                     {"type": "number", "minimum": 0, "maximum": 1},
@@ -440,19 +578,19 @@ def main() -> None:
                         default = None,
                         help    = "Dated export folder holding sql/ "
                                   "(defaults to data/apps/study-plan-explorer/<today>)")
-    parser.add_argument("--fixture",
+    parser.add_argument("--legacy-fixture",
                         type    = Path,
                         default = None,
-                        help    = "App fixture carrying the PDF-derived placements "
-                                  "(defaults to the sibling graphvibes checkout)")
+                        help    = "Optional legacy fixture used only for PDF agreement validation")
+    parser.add_argument("--scrape-file",
+                        type    = Path,
+                        default = None,
+                        help    = "Versioned coursebook placement snapshot (defaults to <export>/scrape/studyplan_web_placements.json)")
     args = parser.parse_args()
 
-    # Resolve the export folder and fixture path from explicit args or the
-    # sibling-checkout defaults.
+    # Resolve the dated export and optional offline validation evidence.
     export_dir = args.export_dir or repo_root / "data" / "apps" / "study-plan-explorer" / dt.date.today().isoformat()
-    fixture_path = args.fixture or (repo_root.parent / "graphvibes" / "apps" / "study-plan-explorer"
-                                    / "src" / "data" / "studyPlans.json")
-    convert(export_dir, fixture_path)
+    convert(export_dir, args.legacy_fixture, args.scrape_file)
 
 # Execute the conversion when the module runs as a script.
 if __name__ == "__main__":
